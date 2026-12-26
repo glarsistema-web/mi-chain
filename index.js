@@ -39,6 +39,7 @@ const POSITIONAL_MODES = Object.freeze({
   publica: 'publica',
   minar: 'minar',
   menu: 'menu',
+  gateway: 'gateway',
   nodo: 'node',
   demo: 'demo',
 });
@@ -215,6 +216,24 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
   const reconnectIntervalMs = parsedReconnect <= 0 ? 0 : Math.max(MIN_RECONNECT_INTERVAL_MS, parsedReconnect);
   const serviceCmd = flags['service-cmd'] || env.SERVICE_CMD || null;
 
+  const gatewayOnly = mode === 'gateway' || parseBoolean(pick('gateway-only', 'GATEWAY_ONLY'), false);
+  const gatewayPortRaw = pick('gateway-port', 'GATEWAY_PORT');
+  const defaultGatewayPort = gatewayOnly ? 4002 : 0;
+  const gatewayPort = gatewayPortRaw === undefined || gatewayPortRaw === ''
+    ? defaultGatewayPort
+    : parseInteger(gatewayPortRaw, defaultGatewayPort, 'gateway-port');
+  const gatewayHost = String(pick('gateway-host', 'GATEWAY_HOST') || '127.0.0.1').trim();
+  if (gatewayHost !== '127.0.0.1' && gatewayHost !== '0.0.0.0') {
+    throw new Error(`Gateway host must be 127.0.0.1 or 0.0.0.0 (got "${gatewayHost}")`);
+  }
+  const gatewayDomainRaw = pick('gateway-domain', 'GATEWAY_DOMAIN');
+  const gatewayDomain = gatewayDomainRaw ? String(gatewayDomainRaw).trim().toLowerCase().replace(/\.+$/, '') : null;
+  const publicGatewayUrlRaw = pick('public-gateway', 'PUBLIC_GATEWAY');
+  const publicGatewayUrl = publicGatewayUrlRaw ? String(publicGatewayUrlRaw).trim() : null;
+
+  const effectiveApiPort = gatewayOnly ? 0 : apiPort;
+  const effectiveMineLoop = gatewayOnly ? false : mineLoop;
+
   const api = String(flags.api || env.API || `http://127.0.0.1:${apiPort > 0 ? apiPort : 4001}`);
   const file = flags.file || null;
   const posName = posMode === 'publica' && positional[1] ? positional[1] : null;
@@ -239,8 +258,13 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
   return {
     port,
     host,
-    apiPort,
+    apiPort: effectiveApiPort,
     apiHost,
+    gatewayOnly,
+    gatewayPort,
+    gatewayHost,
+    gatewayDomain,
+    publicGatewayUrl,
     peers,
     dataDir,
     difficulty,
@@ -254,7 +278,7 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
     latencyMs,
     autoConnectDiscovered,
     pingIntervalMs,
-    mineLoop,
+    mineLoop: effectiveMineLoop,
     mineIntervalMs,
     mineIntervalExplicit,
     reconnectIntervalMs,
@@ -691,6 +715,14 @@ function renderPortalHtml({ wallet, blockchain, p2p, miningController, apiPort }
       return `<tr><td><strong class="mono">${escapeHtml(d.name)}</strong><div class="sub">${label}</div></td><td>${badge}</td><td class="mono">${escapeHtml(shortOwner)}</td><td>${action}</td></tr>`;
     }).join('');
 
+  const gateways = typeof p2p.getKnownGateways === 'function' ? p2p.getKnownGateways() : [];
+  const gatewayRows = gateways.length === 0
+    ? '<tr><td colspan="3" class="muted">Sin gateways federados anunciados todavia</td></tr>'
+    : gateways.map((g) => {
+      const selfTag = g.isSelf ? ' (este nodo)' : '';
+      return `<tr><td class="mono"><a class="btn" href="${escapeHtml(g.gatewayUrl)}/">${escapeHtml(g.gatewayUrl)}</a></td><td>${escapeHtml(g.region || '-')}</td><td class="mono">${escapeHtml((g.nodeId || '') + selfTag)}</td></tr>`;
+    }).join('');
+
   return `<!DOCTYPE html>
 <html lang="es">
 <head>
@@ -749,6 +781,14 @@ function renderPortalHtml({ wallet, blockchain, p2p, miningController, apiPort }
     <table>
       <thead><tr><th>Dominio</th><th>Acceso</th><th>Autor</th><th>Visor</th></tr></thead>
       <tbody>${domainRows}</tbody>
+    </table>
+  </div>
+
+  <div class="section">
+    <h2>Gateways federados activos (${escapeHtml(gateways.length)})</h2>
+    <table>
+      <thead><tr><th>Gateway HTTPS</th><th>Region</th><th>Node ID</th></tr></thead>
+      <tbody>${gatewayRows}</tbody>
     </table>
   </div>
 
@@ -952,8 +992,302 @@ function createMiningController({ config, wallet, blockchain, p2p, saveChain, lo
   return { start, stop, shutdown, getStatus };
 }
 
+function extractSubdomainLabel(hostHeader, gatewayDomain) {
+  if (!gatewayDomain || typeof hostHeader !== 'string') return null;
+  const hostNoPort = hostHeader.trim().toLowerCase().replace(/:\d+$/, '').replace(/\.+$/, '');
+  const suffix = `.${gatewayDomain}`;
+  if (!hostNoPort.endsWith(suffix)) return null;
+  const label = hostNoPort.slice(0, -suffix.length);
+  if (!label || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) return null;
+  return label;
+}
+
+function buildPublicDomainUrl(record, gatewayDomain) {
+  if (!record || !record.isPublic) return null;
+  if (gatewayDomain) {
+    const label = record.name.endsWith('.chain') ? record.name.slice(0, -6) : record.name;
+    if (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label) && label !== 'www') {
+      return `https://${label}.${gatewayDomain}/`;
+    }
+  }
+  return `/ver/${encodeURIComponent(record.name)}`;
+}
+
+function renderFederatedPortalHtml({ blockchain, p2p, gatewayDomain }) {
+  const registry = getEnrichedNameRegistry(blockchain);
+  const publicDomains = Object.values(registry).filter((d) => d && d.isPublic);
+  const gateways = typeof p2p.getKnownGateways === 'function' ? p2p.getKnownGateways() : [];
+  const peerCount = p2p.getPeers().length;
+  const validStr = blockchain.isChainValid() ? 'Valida' : 'Invalida';
+
+  const domainRows = publicDomains.length === 0
+    ? '<tr><td colspan="3" class="muted">Aun no hay paginas publicas .chain registradas.</td></tr>'
+    : publicDomains.map((d) => {
+      const label = d.title ? escapeHtml(d.title) : escapeHtml(d.fileName || d.name);
+      const href = buildPublicDomainUrl(d, gatewayDomain);
+      return `<tr><td><strong class="mono">${escapeHtml(d.name)}</strong><div class="sub">${label}</div></td><td class="mono">#${escapeHtml(d.blockIndex)}</td><td><a class="btn" href="${escapeHtml(href)}">Abrir</a></td></tr>`;
+    }).join('');
+
+  const gatewayRows = gateways.length === 0
+    ? '<tr><td colspan="3" class="muted">Sin otros gateways federados anunciados todavia.</td></tr>'
+    : gateways.map((g) => {
+      const selfTag = g.isSelf ? ' (este gateway)' : '';
+      return `<tr><td><a class="btn" href="${escapeHtml(g.gatewayUrl)}/">${escapeHtml(g.gatewayUrl)}</a></td><td>${escapeHtml(g.region || '-')}</td><td class="mono">${escapeHtml((g.nodeId || '') + selfTag)}</td></tr>`;
+    }).join('');
+
+  return `<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>Mi-Chain &middot; Gateway Publico Federado</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0b1120; color: #e2e8f0; line-height: 1.45; }
+  .wrap { max-width: 960px; margin: 0 auto; padding: 24px 16px 40px; }
+  h1 { margin: 0 0 4px; font-size: 1.6rem; color: #f8fafc; }
+  h2 { margin: 0 0 12px; font-size: 1.1rem; color: #cbd5e1; }
+  .lead { color: #94a3b8; margin: 0 0 20px; font-size: 0.92rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 20px; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 14px 16px; }
+  .section { background: #1e293b; border: 1px solid #334155; border-radius: 10px; padding: 16px; margin-bottom: 18px; overflow-x: auto; }
+  .k { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: #94a3b8; }
+  .v { font-size: 1.15rem; font-weight: 600; color: #f8fafc; margin-top: 4px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.88rem; }
+  .sub { font-size: 0.82rem; color: #94a3b8; margin-top: 2px; }
+  .muted { color: #64748b; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid #334155; vertical-align: middle; }
+  th { font-size: 0.78rem; text-transform: uppercase; color: #94a3b8; }
+  tr:last-child td { border-bottom: none; }
+  .btn { display: inline-block; padding: 5px 12px; border-radius: 6px; background: #2563eb; color: #ffffff; text-decoration: none; font-size: 0.84rem; font-weight: 600; }
+  .btn:hover { background: #1d4ed8; }
+  .foot { text-align: center; color: #64748b; font-size: 0.8rem; margin-top: 16px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Mi-Chain &middot; Gateway Publico Federado</h1>
+  <p class="lead">Solo lectura &middot; Paginas publicas .chain sin JavaScript${gatewayDomain ? ` &middot; Subdominios *.${escapeHtml(gatewayDomain)}` : ''} (actualizacion cada 30s)</p>
+
+  <div class="grid">
+    <div class="card"><div class="k">Altura</div><div class="v">Bloque #${escapeHtml(blockchain.getLatestBlock().index)}</div><div class="sub">${escapeHtml(validStr)}</div></div>
+    <div class="card"><div class="k">Peers</div><div class="v">${escapeHtml(peerCount)}</div><div class="sub">Red P2P</div></div>
+    <div class="card"><div class="k">Recompensa</div><div class="v">${escapeHtml(formatCoins(blockchain.miningReward))} tokens</div><div class="sub">${escapeHtml(formatIntervalMinutes(blockchain.minBlockIntervalMs))}</div></div>
+    <div class="card"><div class="k">Gateways</div><div class="v">${escapeHtml(gateways.length)}</div><div class="sub">Activos en red</div></div>
+  </div>
+
+  <div class="section">
+    <h2>Paginas publicas .chain (${escapeHtml(publicDomains.length)})</h2>
+    <table>
+      <thead><tr><th>Dominio</th><th>Bloque</th><th>Acceso</th></tr></thead>
+      <tbody>${domainRows}</tbody>
+    </table>
+  </div>
+
+  <div class="section">
+    <h2>Gateways federados activos (${escapeHtml(gateways.length)})</h2>
+    <table>
+      <thead><tr><th>Gateway HTTPS</th><th>Region</th><th>Node ID</th></tr></thead>
+      <tbody>${gatewayRows}</tbody>
+    </table>
+  </div>
+
+  <div class="foot">Solo lectura &middot; No acepta claves privadas ni ?key= &middot; Sin cookies ni JavaScript.</div>
+</div>
+</body>
+</html>`;
+}
+
+function createGatewayServer({ config, storage, blockchain, p2p }) {
+  const gatewayDomain = config && config.gatewayDomain
+    ? String(config.gatewayDomain).trim().toLowerCase().replace(/\.+$/, '')
+    : null;
+
+  const endResponse = (res, statusCode, headers, bodyBuf, method) => {
+    const buf = Buffer.isBuffer(bodyBuf) ? bodyBuf : Buffer.from(String(bodyBuf || ''), 'utf8');
+    res.writeHead(statusCode, { ...headers, 'Content-Length': buf.length });
+    res.end(method === 'HEAD' ? undefined : buf);
+  };
+
+  const sendGatewayJson = (res, statusCode, payload, method, extraHeaders = {}) => {
+    const body = Buffer.from(JSON.stringify(payload, null, 2), 'utf8');
+    endResponse(res, statusCode, {
+      ...PORTAL_SECURITY_HEADERS,
+      'Content-Type': 'application/json; charset=utf-8',
+      ...extraHeaders,
+    }, body, method);
+  };
+
+  const servePublicDomain = async (res, method, record) => {
+    const tx = findTxById(blockchain, record.txId);
+    const pubKey = tx && tx.data && typeof tx.data.publicReadKey === 'string'
+      ? tx.data.publicReadKey.trim().toLowerCase()
+      : '';
+    if (!tx || !tx.data || !tx.data.isPublic || !HASH64_RE.test(pubKey)) {
+      sendGatewayJson(
+        res,
+        403,
+        { error: 'Private .chain page; cannot be decrypted on a public federated gateway.' },
+        method,
+        VIEWER_SECURITY_HEADERS
+      );
+      return;
+    }
+
+    const needsSync =
+      !storage.hasManifest(record.contentHash) ||
+      !storage.verifyManifestAndChunks(record.contentHash).valid;
+    if (needsSync) {
+      try {
+        await p2p.syncContent(record.contentHash, { timeoutMs: 15000 });
+      } catch (_syncErr) {
+        sendGatewayJson(res, 504, { error: 'Content sync timeout' }, method, VIEWER_SECURITY_HEADERS);
+        return;
+      }
+    }
+
+    const rec = storage.reconstructFile(record.contentHash, pubKey, null);
+    const { contentType, safeName, attachment } = mapSafeContentType(rec.fileName);
+    const headers = {
+      ...VIEWER_SECURITY_HEADERS,
+      'Content-Type': contentType,
+      'X-Chain-Domain': record.name,
+      'X-Content-Hash': record.contentHash,
+    };
+    if (attachment) {
+      headers['Content-Disposition'] = `attachment; filename="${safeName}"`;
+    }
+    endResponse(res, 200, headers, rec.buffer, method);
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const method = (req.method || 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      sendGatewayJson(res, 405, { error: 'Method Not Allowed' }, 'GET', { Allow: 'GET, HEAD' });
+      return;
+    }
+
+    try {
+      const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${config.gatewayPort || 4002}`);
+      const pathname = reqUrl.pathname;
+
+      if (gatewayDomain) {
+        const subLabel = extractSubdomainLabel(req.headers.host, gatewayDomain);
+        if (subLabel && subLabel !== 'www') {
+          const record = blockchain.resolveName(`${subLabel}.chain`) || blockchain.resolveName(subLabel);
+          if (!record) {
+            const backUrl = config.localMode ? '/' : `https://${gatewayDomain}/`;
+            const html404 = `<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><title>Dominio no encontrado</title></head><body style="font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;padding:40px"><h1>Dominio .chain no encontrado</h1><p>No existe registro para <strong>${escapeHtml(subLabel)}.chain</strong>.</p><p><a style="color:#60a5fa" href="${escapeHtml(backUrl)}">Volver al directorio</a></p></body></html>`;
+            endResponse(res, 404, { ...PORTAL_SECURITY_HEADERS, 'Content-Type': 'text/html; charset=utf-8' }, html404, method);
+            return;
+          }
+          await servePublicDomain(res, method, record);
+          return;
+        }
+      }
+
+      if (pathname === '/') {
+        const html = renderFederatedPortalHtml({ blockchain, p2p, gatewayDomain });
+        endResponse(res, 200, { ...PORTAL_SECURITY_HEADERS, 'Content-Type': 'text/html; charset=utf-8' }, html, method);
+        return;
+      }
+
+      if (pathname === '/health') {
+        const reg = getEnrichedNameRegistry(blockchain);
+        const publicDomainCount = Object.values(reg).filter((d) => d && d.isPublic).length;
+        const gateways = typeof p2p.getKnownGateways === 'function' ? p2p.getKnownGateways() : [];
+        sendGatewayJson(res, 200, {
+          ok: true,
+          chainHeight: blockchain.getLatestBlock().index,
+          isChainValid: blockchain.isChainValid(),
+          publicDomainCount,
+          gatewayCount: gateways.length,
+        }, method);
+        return;
+      }
+
+      if (pathname === '/dns') {
+        const reg = getEnrichedNameRegistry(blockchain);
+        const domains = Object.values(reg)
+          .filter((d) => d && d.isPublic)
+          .map((d) => ({
+            name: d.name,
+            contentHash: d.contentHash,
+            title: d.title,
+            fileName: d.fileName,
+            updatedAt: d.updatedAt,
+            blockIndex: d.blockIndex,
+            url: buildPublicDomainUrl(d, gatewayDomain),
+          }));
+        const gateways = typeof p2p.getKnownGateways === 'function' ? p2p.getKnownGateways() : [];
+        sendGatewayJson(res, 200, {
+          gatewayDomain,
+          chainHeight: blockchain.getLatestBlock().index,
+          isChainValid: blockchain.isChainValid(),
+          domains,
+          gateways,
+        }, method);
+        return;
+      }
+
+      if (pathname.startsWith('/dns/')) {
+        const rawName = decodeURIComponent(pathname.slice('/dns/'.length));
+        if (!isValidVirtualName(rawName)) {
+          sendGatewayJson(res, 400, { error: 'Invalid virtual domain name' }, method);
+          return;
+        }
+        const record = blockchain.resolveName(rawName);
+        if (!record) {
+          sendGatewayJson(res, 404, { error: 'Virtual domain not found' }, method);
+          return;
+        }
+        const enriched = enrichNameRecord(blockchain, record);
+        sendGatewayJson(res, 200, {
+          name: enriched.name,
+          contentHash: enriched.contentHash,
+          isPublic: enriched.isPublic,
+          title: enriched.title,
+          fileName: enriched.fileName,
+          updatedAt: enriched.updatedAt,
+          blockIndex: enriched.blockIndex,
+          url: buildPublicDomainUrl(enriched, gatewayDomain),
+        }, method);
+        return;
+      }
+
+      if (pathname.startsWith('/ver/')) {
+        const rawName = decodeURIComponent(pathname.slice('/ver/'.length));
+        if (!isValidVirtualName(rawName)) {
+          sendGatewayJson(res, 400, { error: 'Invalid virtual domain name' }, method, VIEWER_SECURITY_HEADERS);
+          return;
+        }
+        const record = blockchain.resolveName(rawName);
+        if (!record) {
+          sendGatewayJson(res, 404, { error: 'Virtual domain not found' }, method, VIEWER_SECURITY_HEADERS);
+          return;
+        }
+        await servePublicDomain(res, method, record);
+        return;
+      }
+
+      sendGatewayJson(res, 404, { error: 'Not Found' }, method);
+    } catch (_err) {
+      sendGatewayJson(res, 400, { error: 'Bad Request' }, method, VIEWER_SECURITY_HEADERS);
+    }
+  });
+
+  return server;
+}
+
 function createNodeRuntime(config, { logger = console } = {}) {
-  const wallet = loadOrCreateWallet(config.dataDir);
+  const wallet = config.gatewayOnly
+    ? (fs.existsSync(path.join(config.dataDir, 'wallet.json'))
+      ? loadOrCreateWallet(config.dataDir)
+      : Wallet.generate())
+    : loadOrCreateWallet(config.dataDir);
   const storage = new DistributedStorage({
     storageDir: path.join(config.dataDir, 'storage'),
     chunkSize: config.chunkSize,
@@ -974,6 +1308,8 @@ function createNodeRuntime(config, { logger = console } = {}) {
     simulatedLatencyMs: config.latencyMs || 0,
     autoConnectDiscovered: config.autoConnectDiscovered !== undefined ? Boolean(config.autoConnectDiscovered) : true,
     pingIntervalMs: config.pingIntervalMs || 5000,
+    publicGatewayUrl: config.publicGatewayUrl || null,
+    publicGatewayDomain: config.gatewayDomain || null,
   });
 
   p2p.on('block:received', () => {
@@ -2809,6 +3145,25 @@ async function runNodeMode(config) {
     console.log(`[API] Portal/Visor interno (solo este equipo, NO expuesto a Internet): http://127.0.0.1:${config.apiPort}/`);
   }
 
+  let gatewayServer = null;
+  if (config.gatewayPort > 0) {
+    gatewayServer = createGatewayServer({ config, storage, blockchain, p2p });
+    await new Promise((resolve, reject) => {
+      gatewayServer.once('error', reject);
+      gatewayServer.listen({ port: config.gatewayPort, host: config.gatewayHost || '127.0.0.1', ipv6Only: false }, () => {
+        gatewayServer.removeListener('error', reject);
+        resolve();
+      });
+    });
+    console.log(`[GATEWAY] Gateway publico solo-lectura escuchando en http://${config.gatewayHost || '127.0.0.1'}:${config.gatewayPort}/`);
+    if (config.gatewayDomain) {
+      console.log(`[GATEWAY] Subdominios habilitados: *.${config.gatewayDomain}`);
+    }
+    if (config.publicGatewayUrl) {
+      console.log(`[GATEWAY] URL anunciada por GATEWAY_EXCHANGE: ${config.publicGatewayUrl}`);
+    }
+  }
+
   let shuttingDown = false;
   const reconnectIntervalMs = config.reconnectIntervalMs || 0;
   const bootstrapStates = new Map();
@@ -2900,6 +3255,9 @@ async function runNodeMode(config) {
     } catch (_err) {
       // Ignore save error during shutdown
     }
+    if (gatewayServer) {
+      await new Promise((resolve) => gatewayServer.close(() => resolve()));
+    }
     if (apiServer) {
       await new Promise((resolve) => apiServer.close(() => resolve()));
     }
@@ -2912,11 +3270,29 @@ async function runNodeMode(config) {
   process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
+async function runGatewayMode(config) {
+  const gwConfig = {
+    ...config,
+    gatewayOnly: true,
+    apiPort: 0,
+    mineLoop: false,
+    gatewayPort: config.gatewayPort > 0 ? config.gatewayPort : 4002,
+  };
+  console.log('[GATEWAY] Iniciando en modo federado SOLO LECTURA (sin API privada, sin mineria).');
+  console.log(`[GATEWAY] Sugerencia Cloudflare Tunnel (SOLO puerto del gateway, NUNCA 4001):`);
+  console.log(`          cloudflared tunnel --url http://127.0.0.1:${gwConfig.gatewayPort}`);
+  await runNodeMode(gwConfig);
+}
+
 async function main() {
   const config = buildConfig(process.argv.slice(2), process.env);
 
   if (config.mode === 'demo') {
     await runDemo(config);
+    return;
+  }
+  if (config.mode === 'gateway') {
+    await runGatewayMode(config);
     return;
   }
   if (config.mode === 'node') {
@@ -2937,9 +3313,11 @@ module.exports = {
   buildConfig,
   createNodeRuntime,
   createApiServer,
+  createGatewayServer,
   runDemo,
   runClientMode,
   runMenuMode,
+  runGatewayMode,
   loadOrCreateWallet,
   loadOrCreateBlockchain,
   saveBlockchain,
