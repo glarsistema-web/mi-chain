@@ -113,6 +113,10 @@ function sanitizeSafeHost(rawHost, { relayDomain = null } = {}) {
     return '';
   }
 
+  if (trimmed.endsWith('.chain') && SAFE_DOMAIN_RE.test(trimmed)) {
+    return trimmed;
+  }
+
   if (relayDomain) {
     if (trimmed === relayDomain || trimmed.endsWith(`.${relayDomain}`)) {
       return trimmed;
