@@ -2,7 +2,7 @@
 .SYNOPSIS
     Instalador rapido de un solo comando para mi-chain en Windows (PowerShell 5.1+).
 .DESCRIPTION
-    Descarga los 8 archivos del prototipo desde BaseUrl (https:// obligatorio salvo 127.0.0.1/localhost),
+    Descarga los 9 archivos del prototipo desde BaseUrl (https:// obligatorio salvo 127.0.0.1/localhost),
     verifica o instala Node.js >= 20 LTS oficial con comprobacion SHA-256, preserva datos existentes
     (wallet.json, chain.json, profile-keys.json), configura auto-minado ligero y servicio de usuario
     en segundo plano (sin admin), y crea los comandos:
@@ -327,8 +327,8 @@ try {
 
     $nodeVersionDisplay = (& $NodeExe -v 2>$null | Select-Object -First 1).ToString().Trim()
 
-    # --- Paso 2: Descargar estrictamente los 8 archivos en app/ (sin tocar data/) ---
-    $requiredFiles = @('wallet.js', 'storage.js', 'blockchain.js', 'p2p.js', 'tunnel.js', 'dns.js', 'index.js', 'package.json')
+    # --- Paso 2: Descargar estrictamente los 9 archivos en app/ (sin tocar data/) ---
+    $requiredFiles = @('wallet.js', 'storage.js', 'blockchain.js', 'p2p.js', 'onion.js', 'tunnel.js', 'dns.js', 'index.js', 'package.json')
     $stageDir = Join-Path $TempRoot 'app'
     New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
@@ -347,7 +347,7 @@ try {
         $destPath = Join-Path $AppDir $fileName
         Copy-Item -LiteralPath $stagePath -Destination $destPath -Force
     }
-    Write-Host '[OK] Los 8 archivos de la aplicacion fueron instalados en app\ (datos en data\ preservados).' -ForegroundColor Green
+    Write-Host '[OK] Los 9 archivos de la aplicacion fueron instalados en app\ (datos en data\ preservados).' -ForegroundColor Green
 
     # --- Paso 3: Crear lanzadores y control de servicio de usuario en bin\ ---
     $cmdNode = Format-CmdArg -Value $NodeExe
