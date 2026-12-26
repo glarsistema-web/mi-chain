@@ -619,7 +619,7 @@ fi
 
 NODE_VER_DISPLAY="$("$NODE_BIN" -v 2>/dev/null || printf 'desconocida')"
 
-# --- Paso 2: Descargar estrictamente los 8 archivos en app/ (sin tocar data/) ---
+# --- Paso 2: Descargar estrictamente los 9 archivos en app/ (sin tocar data/) ---
 stage_app="$TMP_ROOT/app"
 mkdir -p "$stage_app"
 
@@ -629,7 +629,7 @@ if [ "$BASE_SCHEME" = "http" ]; then
 fi
 
 printf '%s\n' "[INFO] Descargando archivos desde $CHAIN_BASE_URL..."
-FILES="wallet.js storage.js blockchain.js p2p.js tunnel.js dns.js index.js package.json"
+FILES="wallet.js storage.js blockchain.js p2p.js onion.js tunnel.js dns.js index.js package.json"
 for fname in $FILES; do
   download_file "$CHAIN_BASE_URL/$fname" "$stage_app/$fname" "$https_only_base"
   if [ ! -s "$stage_app/$fname" ]; then
@@ -645,7 +645,7 @@ fi
 for fname in $FILES; do
   cp -f "$stage_app/$fname" "$APP_DIR/$fname"
 done
-printf '%s\n' '[OK] Los 8 archivos de la aplicacion fueron instalados en app/ (datos en data/ preservados).'
+printf '%s\n' '[OK] Los 9 archivos de la aplicacion fueron instalados en app/ (datos en data/ preservados).'
 
 # --- Paso 3: Crear lanzadores ejecutables y servicio en CHAIN_BIN_DIR ---
 API_URL="http://127.0.0.1:$CHAIN_API_PORT"
