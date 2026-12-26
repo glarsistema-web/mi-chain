@@ -1,0 +1,17 @@
+{
+  "name": "p2p-blockchain-storage",
+  "version": "1.0.0",
+  "description": "Local IPv4 P2P blockchain with ECDSA wallets, PoW, gas-by-byte, virtual domain registry, and AES-256-GCM encrypted distributed chunk storage (zero external dependencies).",
+  "type": "commonjs",
+  "main": "index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node index.js",
+    "node1": "node index.js --port 3001 --api-port 4001",
+    "node2": "node index.js --port 3002 --api-port 4002 --peers ws://127.0.0.1:3001",
+    "demo": "node index.js --mode demo"
+  },
+  "dependencies": {}
+}
