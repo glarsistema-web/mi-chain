@@ -706,12 +706,16 @@ class P2PNode extends EventEmitter {
 
   _getHandshakePayload() {
     const challenge = createHandshakeChallenge();
+    const minBlockIntervalMs = Number.isInteger(this.blockchain.minBlockIntervalMs)
+      ? this.blockchain.minBlockIntervalMs
+      : 0;
     const signingObj = {
       protocol: PROTOCOL_VERSION,
       nodeId: this.nodeId,
       networkId: this.networkId,
       genesisHash: this._getGenesisHash(),
       difficulty: this.blockchain.difficulty,
+      minBlockIntervalMs,
       challenge,
     };
     const signature = this.wallet.sign(signingObj);
@@ -725,6 +729,7 @@ class P2PNode extends EventEmitter {
       chainHeight: this._getChainHeight(),
       genesisHash: signingObj.genesisHash,
       difficulty: this.blockchain.difficulty,
+      minBlockIntervalMs,
       region: this.region,
     };
     const endpoint = this._getLocalAdvertisableEndpoint();
@@ -1796,6 +1801,17 @@ class P2PNode extends EventEmitter {
         message: 'Difficulty mismatch',
       };
     }
+    if (
+      Number.isInteger(this.blockchain.minBlockIntervalMs) &&
+      Number.isInteger(payload.minBlockIntervalMs) &&
+      payload.minBlockIntervalMs !== this.blockchain.minBlockIntervalMs
+    ) {
+      return {
+        valid: false,
+        reason: 'BLOCK_INTERVAL_MISMATCH',
+        message: 'Minimum block interval mismatch',
+      };
+    }
     if (typeof payload.nodeId !== 'string' || payload.nodeId.trim().length === 0) {
       return { valid: false, reason: 'INVALID_NODE_ID', message: 'Missing or invalid nodeId' };
     }
@@ -1824,6 +1840,9 @@ class P2PNode extends EventEmitter {
       difficulty: payload.difficulty,
       challenge: payload.challenge,
     };
+    if (payload.minBlockIntervalMs !== undefined) {
+      signedObj.minBlockIntervalMs = payload.minBlockIntervalMs;
+    }
     if (!verifySignature(payload.publicKey, signedObj, payload.signature)) {
       return { valid: false, reason: 'INVALID_SIGNATURE', message: 'Invalid handshake ECDSA signature' };
     }
