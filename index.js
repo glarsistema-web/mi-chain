@@ -1030,13 +1030,31 @@ function createMiningController({ config, wallet, blockchain, p2p, saveChain, lo
   return { start, stop, shutdown, getStatus };
 }
 
+function extractDirectChainHost(hostHeader, tld = 'chain') {
+  if (typeof hostHeader !== 'string') return null;
+  const hostNoPort = hostHeader.trim().toLowerCase().replace(/:\d+$/, '').replace(/\.+$/, '');
+  const suffix = `.${tld}`;
+  if (!hostNoPort || !hostNoPort.endsWith(suffix)) return null;
+  if (hostNoPort.length > 253 || hostNoPort.includes('..') || /[\s\\/@?#]/.test(hostNoPort)) return null;
+  const labels = hostNoPort.split('.');
+  if (labels.length < 2) return null;
+  for (const lbl of labels) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(lbl)) return null;
+  }
+  return isValidVirtualName(hostNoPort) ? hostNoPort : null;
+}
+
 function extractSubdomainLabel(hostHeader, gatewayDomain) {
   if (!gatewayDomain || typeof hostHeader !== 'string') return null;
   const hostNoPort = hostHeader.trim().toLowerCase().replace(/:\d+$/, '').replace(/\.+$/, '');
   const suffix = `.${gatewayDomain}`;
   if (!hostNoPort.endsWith(suffix)) return null;
   const label = hostNoPort.slice(0, -suffix.length);
-  if (!label || !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) return null;
+  if (!label || label.length > 180 || label.includes('..')) return null;
+  const parts = label.split('.');
+  for (const part of parts) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part)) return null;
+  }
   return label;
 }
 
@@ -1211,6 +1229,18 @@ function createGatewayServer({ config, storage, blockchain, p2p }) {
     try {
       const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${config.gatewayPort || 4002}`);
       const pathname = reqUrl.pathname;
+
+      const directChainHost = extractDirectChainHost(req.headers.host);
+      if (directChainHost && pathname !== '/health' && pathname !== '/dns' && !pathname.startsWith('/dns/')) {
+        const record = blockchain.resolveName(directChainHost);
+        if (!record) {
+          const html404 = `<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><title>Dominio no encontrado</title></head><body style="font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;padding:40px"><h1>Dominio .chain no encontrado</h1><p>No existe registro para <strong>${escapeHtml(directChainHost)}</strong>.</p><p><a style="color:#60a5fa" href="/">Volver al directorio</a></p></body></html>`;
+          endResponse(res, 404, { ...PORTAL_SECURITY_HEADERS, 'Content-Type': 'text/html; charset=utf-8' }, html404, method);
+          return;
+        }
+        await servePublicDomain(res, method, record);
+        return;
+      }
 
       if (gatewayDomain) {
         const subLabel = extractSubdomainLabel(req.headers.host, gatewayDomain);
@@ -1388,6 +1418,51 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
       const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${config.apiPort || 80}`);
       const pathname = reqUrl.pathname;
       const method = (req.method || 'GET').toUpperCase();
+
+      // Direct *.chain Host resolution on local node (strictly read-only to block DNS rebinding attacks!)
+      const directChainHost = extractDirectChainHost(req.headers.host);
+      if (directChainHost) {
+        isViewerRoute = true;
+        if (method !== 'GET' && method !== 'HEAD') {
+          sendJson(res, 405, { error: 'Method Not Allowed on .chain host' }, { ...VIEWER_SECURITY_HEADERS, Allow: 'GET, HEAD' });
+          return;
+        }
+        const record = blockchain.resolveName(directChainHost);
+        if (!record) {
+          sendJson(res, 404, { error: 'Virtual domain not found' }, VIEWER_SECURITY_HEADERS);
+          return;
+        }
+        const tx = findTxById(blockchain, record.txId);
+        const pubKey = tx && tx.data && typeof tx.data.publicReadKey === 'string'
+          ? tx.data.publicReadKey.trim().toLowerCase()
+          : '';
+        if (!tx || !tx.data || !tx.data.isPublic || !HASH64_RE.test(pubKey)) {
+          sendJson(res, 403, { error: 'Private .chain page; use http://127.0.0.1:<apiPort>/ver/<name>?key=<HEX>.' }, VIEWER_SECURITY_HEADERS);
+          return;
+        }
+        const needsSync = !storage.hasManifest(record.contentHash) || !storage.verifyManifestAndChunks(record.contentHash).valid;
+        if (needsSync) {
+          try {
+            await p2p.syncContent(record.contentHash, { timeoutMs: 15000 });
+          } catch (_err) {
+            sendJson(res, 504, { error: 'Content sync timeout' }, VIEWER_SECURITY_HEADERS);
+            return;
+          }
+        }
+        const rec = storage.reconstructFile(record.contentHash, pubKey, null);
+        const { contentType, safeName, attachment } = mapSafeContentType(rec.fileName);
+        const headers = {
+          ...VIEWER_SECURITY_HEADERS,
+          'Content-Type': contentType,
+          'Content-Length': rec.buffer.length,
+          'X-Chain-Domain': record.name,
+          'X-Content-Hash': record.contentHash,
+        };
+        if (attachment) headers['Content-Disposition'] = `attachment; filename="${safeName}"`;
+        res.writeHead(200, headers);
+        res.end(method === 'HEAD' ? undefined : rec.buffer);
+        return;
+      }
 
       if (method === 'GET' && pathname === '/') {
         const html = renderPortalHtml({
