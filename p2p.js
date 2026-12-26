@@ -16,6 +16,16 @@ const {
   sanitizeFileName,
   sha256,
 } = require('./storage');
+const {
+  ONION_MAX_HOPS,
+  generateOnionKeyPair,
+  validateOnionPublicKey,
+  buildOnionPacket,
+  peelOnionCell,
+  wrapOnionReply,
+  unwrapOnionReply,
+  selectOnionPath,
+} = require('./onion');
 
 const PROTOCOL_VERSION = 'p2p-chain/1';
 const WS_GUID = '258EAFA5-E914-47DA-95CA-95AB0DC5B95B';
@@ -63,6 +73,8 @@ const ALLOWED_MESSAGE_TYPES = Object.freeze(new Set([
   'CHUNK',
   'PEER_EXCHANGE',
   'GATEWAY_EXCHANGE',
+  'ONION_CELL',
+  'ONION_REPLY',
 ]));
 
 const FORBIDDEN_PAYLOAD_KEYS = Object.freeze(new Set([
@@ -240,14 +252,17 @@ function isAuthorizedPeerEndpoint(urlStr, { localMode = false } = {}) {
   const port = Number(parsed.port);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
 
-  const host = parsed.hostname;
-  if (!host || host.includes(':') || host.startsWith('[')) return false;
+  const rawHost = parsed.hostname;
+  if (!rawHost) return false;
+  const isBracketedV6 = rawHost.startsWith('[') && rawHost.endsWith(']');
+  const host = isBracketedV6 ? rawHost.slice(1, -1) : rawHost;
   const isStrictV4 = IPV4_STRICT_RE.test(host);
-  const isDomain = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i.test(host) && !host.includes('..');
-  if (!isStrictV4 && !isDomain) return false;
+  const isStrictV6 = isBracketedV6 && host.includes(':') && expandIPv6Groups(host) !== null;
+  const isDomain = !isBracketedV6 && !host.includes(':') && /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i.test(host) && !host.includes('..');
+  if (!isStrictV4 && !isStrictV6 && !isDomain) return false;
 
   // Reject disguised numeric/hex IPv4 literals
-  if (!isStrictV4 && /^(?:\d+|0x[0-9a-f]+)(?:\.(?:\d+|0x[0-9a-f]+))*$/i.test(host)) {
+  if (!isStrictV4 && !isStrictV6 && /^(?:\d+|0x[0-9a-f]+)(?:\.(?:\d+|0x[0-9a-f]+))*$/i.test(host)) {
     return false;
   }
 
@@ -583,8 +598,9 @@ function decodeFrames(buffer, { maxPayloadBytes = DEFAULT_MAX_PAYLOAD_BYTES, exp
 }
 
 function normalizePeerUrl(target, defaultHost = '127.0.0.1') {
+  const fmtHost = defaultHost.includes(':') && !defaultHost.startsWith('[') ? `[${defaultHost}]` : defaultHost;
   if (typeof target === 'number' && Number.isInteger(target) && target > 0 && target <= 65535) {
-    return `ws://${defaultHost}:${target}`;
+    return `ws://${fmtHost}:${target}`;
   }
   const raw = String(target || '').trim();
   if (!raw) {
@@ -593,7 +609,7 @@ function normalizePeerUrl(target, defaultHost = '127.0.0.1') {
   if (/^\d+$/.test(raw)) {
     const port = Number(raw);
     if (port < 1 || port > 65535) throw new Error(`Invalid peer port: ${raw}`);
-    return `ws://${defaultHost}:${port}`;
+    return `ws://${fmtHost}:${port}`;
   }
   return raw.includes('://') ? raw : `ws://${raw}`;
 }
@@ -710,6 +726,12 @@ class P2PNode extends EventEmitter {
         : DEFAULT_RATE_LIMIT.maxViolations,
     };
 
+    const onionKp = generateOnionKeyPair();
+    this.onionPublicKey = onionKp.publicKey;
+    this._onionPrivateKey = onionKp.privateKey;
+    this._prevOnionPublicKey = null;
+    this._prevOnionPrivateKey = null;
+
     this.server = null;
     this.running = false;
     this.peers = new Map();
@@ -718,6 +740,8 @@ class P2PNode extends EventEmitter {
     this.knownGateways = new Map();
     this.dialBackoff = new Map();
     this.pendingRelays = new Map();
+    this.pendingOnionRelays = new Map();
+    this.pendingOnionWaiters = new Map();
     this.pendingChunkWaiters = new Map();
     this.pendingManifestWaiters = new Map();
     this.rateLimits = new Map();
@@ -738,6 +762,10 @@ class P2PNode extends EventEmitter {
       rejectedPeerAddresses: 0,
       relayedMessages: 0,
       chunkVerificationFailures: 0,
+      onionCircuitsBuilt: 0,
+      onionRelayed: 0,
+      onionServed: 0,
+      onionRejected: 0,
     };
   }
 
@@ -795,8 +823,22 @@ class P2PNode extends EventEmitter {
   _getLocalAdvertisableEndpoint() {
     if (!this.port || this.port <= 0) return null;
     if (!this.localMode && isPrivateOrLocalHost(this.host)) return null;
-    const candidate = `ws://${this.host}:${this.port}`;
+    if (this.host === '::' || this.host === '0.0.0.0') return null;
+    const fmtHost = this.host.includes(':') && !this.host.startsWith('[') ? `[${this.host}]` : this.host;
+    const candidate = `ws://${fmtHost}:${this.port}`;
     return isAuthorizedPeerEndpoint(candidate, { localMode: this.localMode }) ? candidate : null;
+  }
+
+  rotateOnionKey() {
+    const nextKp = generateOnionKeyPair();
+    this._prevOnionPublicKey = this.onionPublicKey;
+    this._prevOnionPrivateKey = this._onionPrivateKey;
+    this.onionPublicKey = nextKp.publicKey;
+    this._onionPrivateKey = nextKp.privateKey;
+    if (this.running) {
+      this._sendPeerExchange();
+    }
+    return this.onionPublicKey;
   }
 
   _getHandshakePayload() {
@@ -811,6 +853,7 @@ class P2PNode extends EventEmitter {
       genesisHash: this._getGenesisHash(),
       difficulty: this.blockchain.difficulty,
       minBlockIntervalMs,
+      onionPublicKey: this.onionPublicKey,
       challenge,
     };
     const signature = this.wallet.sign(signingObj);
@@ -818,6 +861,7 @@ class P2PNode extends EventEmitter {
       protocol: PROTOCOL_VERSION,
       nodeId: this.nodeId,
       publicKey: this.publicKey,
+      onionPublicKey: this.onionPublicKey,
       challenge,
       signature,
       networkId: this.networkId,
@@ -941,6 +985,9 @@ class P2PNode extends EventEmitter {
     const updated = {
       nodeId: entry.nodeId,
       publicKey: entry.publicKey,
+      onionPublicKey: validateOnionPublicKey(entry.onionPublicKey)
+        ? entry.onionPublicKey
+        : (existing ? existing.onionPublicKey : null),
       chainHeight: Number.isInteger(entry.chainHeight) ? entry.chainHeight : (existing ? existing.chainHeight : 0),
       region: sanitizeRegion(entry.region) || (existing ? existing.region : null),
       rttMs: typeof entry.rttMs === 'number' && Number.isFinite(entry.rttMs) && entry.rttMs >= 0
@@ -993,6 +1040,7 @@ class P2PNode extends EventEmitter {
     const selfEntry = {
       nodeId: this.nodeId,
       publicKey: this.publicKey,
+      onionPublicKey: this.onionPublicKey,
       chainHeight: this._getChainHeight(),
       region: this.region,
       rttMs: 0,
@@ -1008,6 +1056,7 @@ class P2PNode extends EventEmitter {
       const item = {
         nodeId: p.nodeId,
         publicKey: p.publicKey,
+        onionPublicKey: p.onionPublicKey || null,
         chainHeight: p.remoteChainHeight,
         region: p.region,
         rttMs: p.rttMs !== null ? Number(p.rttMs.toFixed(3)) : null,
@@ -1027,6 +1076,7 @@ class P2PNode extends EventEmitter {
         const item = {
           nodeId: kp.nodeId,
           publicKey: kp.publicKey,
+          onionPublicKey: kp.onionPublicKey || null,
           chainHeight: kp.chainHeight,
           region: kp.region,
           rttMs: kp.rttMs,
@@ -1175,6 +1225,20 @@ class P2PNode extends EventEmitter {
     }
     this.pendingManifestWaiters.clear();
 
+    for (const waiter of this.pendingOnionWaiters.values()) {
+      clearTimeout(waiter.timer);
+      for (const k of waiter.replyKeys) {
+        if (Buffer.isBuffer(k)) k.fill(0);
+      }
+      waiter.reject(new Error('Node shutting down'));
+    }
+    this.pendingOnionWaiters.clear();
+
+    for (const relay of this.pendingOnionRelays.values()) {
+      if (Buffer.isBuffer(relay.replyKey)) relay.replyKey.fill(0);
+    }
+    this.pendingOnionRelays.clear();
+
     this.pendingRelays.clear();
 
     const peers = Array.from(this.peers.values());
@@ -1259,6 +1323,7 @@ class P2PNode extends EventEmitter {
       endpoint,
       nodeId: null,
       publicKey: null,
+      onionPublicKey: null,
       region: null,
       protocol: null,
       networkId: null,
@@ -1320,11 +1385,13 @@ class P2PNode extends EventEmitter {
     }
 
     const parsed = new URL(endpoint);
-    const hostname = parsed.hostname;
+    const rawHostname = parsed.hostname;
+    const isBracketedV6 = rawHostname.startsWith('[') && rawHostname.endsWith(']');
+    const hostname = isBracketedV6 ? rawHostname.slice(1, -1) : rawHostname;
     const port = Number(parsed.port);
     const path = '/';
 
-    const isLocalHost = hostname === this.host || hostname === '127.0.0.1' || hostname === '0.0.0.0';
+    const isLocalHost = hostname === this.host || hostname === '127.0.0.1' || hostname === '::1' || hostname === '0.0.0.0' || hostname === '::';
     if (isLocalHost && port === this.port) {
       return null;
     }
@@ -1356,10 +1423,10 @@ class P2PNode extends EventEmitter {
         port,
         path,
         method: 'GET',
-        family: 4,
+        family: isBracketedV6 ? 6 : 4,
         timeout: timeoutMs,
         headers: {
-          Host: `${hostname}:${port}`,
+          Host: `${rawHostname}:${port}`,
           Upgrade: 'websocket',
           Connection: 'Upgrade',
           'Sec-WebSocket-Key': wsKey,
@@ -1947,6 +2014,12 @@ class P2PNode extends EventEmitter {
     if (payload.minBlockIntervalMs !== undefined) {
       signedObj.minBlockIntervalMs = payload.minBlockIntervalMs;
     }
+    if (payload.onionPublicKey !== undefined) {
+      if (!validateOnionPublicKey(payload.onionPublicKey)) {
+        return { valid: false, reason: 'INVALID_ONION_KEY', message: 'Invalid X25519 onionPublicKey' };
+      }
+      signedObj.onionPublicKey = payload.onionPublicKey;
+    }
     if (!verifySignature(payload.publicKey, signedObj, payload.signature)) {
       return { valid: false, reason: 'INVALID_SIGNATURE', message: 'Invalid handshake ECDSA signature' };
     }
@@ -1993,6 +2066,7 @@ class P2PNode extends EventEmitter {
     const oldKey = peer.rateLimitKey;
     peer.nodeId = payload.nodeId;
     peer.publicKey = payload.publicKey;
+    peer.onionPublicKey = validateOnionPublicKey(payload.onionPublicKey) ? payload.onionPublicKey : null;
     peer.region = sanitizeRegion(payload.region);
     peer.protocol = payload.protocol;
     peer.networkId = payload.networkId;
@@ -2014,6 +2088,7 @@ class P2PNode extends EventEmitter {
     this._upsertKnownPeer({
       nodeId: peer.nodeId,
       publicKey: peer.publicKey,
+      onionPublicKey: peer.onionPublicKey,
       chainHeight: peer.remoteChainHeight,
       region: peer.region,
       rttMs: peer.rttMs,
@@ -2361,7 +2436,14 @@ class P2PNode extends EventEmitter {
         const now = Date.now();
         const selfAdvertised = Boolean(this._getLocalAdvertisableEndpoint());
         for (const entry of slice) {
-          const accepted = this._upsertKnownPeer(entry);
+          let safeEntry = entry;
+          if (entry && entry.nodeId === peer.nodeId && validateOnionPublicKey(entry.onionPublicKey)) {
+            peer.onionPublicKey = entry.onionPublicKey;
+          } else if (entry && entry.nodeId !== peer.nodeId && this._isConnectedToNodeId(entry.nodeId)) {
+            // Do not let third-party gossip override a directly handshaked peer's onion key
+            safeEntry = { ...entry, onionPublicKey: null };
+          }
+          const accepted = this._upsertKnownPeer(safeEntry);
           const shouldInitiate = !selfAdvertised || this.nodeId < entry.nodeId;
           if (
             accepted &&
@@ -2869,6 +2951,16 @@ class P2PNode extends EventEmitter {
         return;
       }
 
+      case 'ONION_CELL': {
+        this._handleOnionCell(peer, payload);
+        return;
+      }
+
+      case 'ONION_REPLY': {
+        this._handleOnionReply(peer, payload);
+        return;
+      }
+
       default:
         this._recordSecurityBlock(peer, 'DISALLOWED_MESSAGE_TYPE', 'Message type is not allowed');
     }
@@ -3150,6 +3242,257 @@ class P2PNode extends EventEmitter {
     };
   }
 
+  _prunePendingOnionRelays(now = Date.now()) {
+    const cutoff = now - RELAY_TTL_MS;
+    for (const [hopId, entry] of this.pendingOnionRelays.entries()) {
+      if (entry.createdAt < cutoff) {
+        if (Buffer.isBuffer(entry.replyKey)) entry.replyKey.fill(0);
+        this.pendingOnionRelays.delete(hopId);
+      }
+    }
+    while (this.pendingOnionRelays.size > 500) {
+      const oldest = this.pendingOnionRelays.keys().next().value;
+      if (oldest === undefined) break;
+      const entry = this.pendingOnionRelays.get(oldest);
+      if (entry && Buffer.isBuffer(entry.replyKey)) entry.replyKey.fill(0);
+      this.pendingOnionRelays.delete(oldest);
+    }
+  }
+
+  _executeOnionExitRequest(request) {
+    if (request.type === 'GET_CHUNK') {
+      const hash = assertSafeHash(request.hash, 'hash');
+      if (!this.storage.isChunkReferencedByManifest(hash)) {
+        return { ok: false, error: 'CHUNK_NOT_IN_MANIFEST' };
+      }
+      const chunkBuf = this.storage.readNetworkChunk(hash, { requireInManifest: true });
+      if (!chunkBuf) {
+        return { ok: false, error: 'CHUNK_NOT_FOUND' };
+      }
+      return { ok: true, hash, data: chunkBuf.toString('base64') };
+    }
+    if (request.type === 'GET_MANIFEST') {
+      const contentHash = assertSafeHash(request.contentHash, 'contentHash');
+      const manifest = this.storage.getManifest(contentHash);
+      if (!manifest) {
+        return { ok: false, error: 'MANIFEST_NOT_FOUND' };
+      }
+      return { ok: true, contentHash, manifest };
+    }
+    if (request.type === 'GET_DNS') {
+      const record = this.blockchain.resolveName(request.name);
+      if (!record) {
+        return { ok: false, error: 'DOMAIN_NOT_FOUND' };
+      }
+      let isPublic = false;
+      let title = null;
+      let fileName = null;
+      for (const blk of this.blockchain.chain) {
+        const tx = (blk.transactions || []).find((t) => t.id === record.txId);
+        if (tx && tx.data && typeof tx.data === 'object') {
+          isPublic = Boolean(tx.data.isPublic && typeof tx.data.publicReadKey === 'string' && /^[a-f0-9]{64}$/.test(tx.data.publicReadKey));
+          title = typeof tx.data.title === 'string' ? tx.data.title : null;
+          fileName = typeof tx.data.fileName === 'string' ? sanitizeFileName(tx.data.fileName) : null;
+          break;
+        }
+      }
+      return {
+        ok: true,
+        name: record.name,
+        contentHash: record.contentHash,
+        blockIndex: record.blockIndex,
+        isPublic,
+        title,
+        fileName,
+      };
+    }
+    return { ok: false, error: 'FORBIDDEN_ONION_REQUEST' };
+  }
+
+  _handleOnionCell(peer, payload) {
+    const hopId = payload && typeof payload.hopId === 'string' ? payload.hopId : '';
+    if (!/^[a-f0-9]{16,64}$/.test(hopId) || !payload.cell) {
+      this.stats.onionRejected += 1;
+      this.stats.securityBlockedCount += 1;
+      return;
+    }
+
+    let peeled;
+    try {
+      peeled = peelOnionCell(payload.cell, this._onionPrivateKey);
+    } catch (_firstErr) {
+      if (!this._prevOnionPrivateKey) {
+        this.stats.onionRejected += 1;
+        this.stats.securityBlockedCount += 1;
+        return;
+      }
+      try {
+        peeled = peelOnionCell(payload.cell, this._prevOnionPrivateKey);
+      } catch (_secondErr) {
+        this.stats.onionRejected += 1;
+        this.stats.securityBlockedCount += 1;
+        return;
+      }
+    }
+
+    if (peeled.kind === 'RELAY') {
+      let nextPeer = null;
+      for (const other of this.peers.values()) {
+        if (!other.closed && other.handshaked && other.nodeId === peeled.nextNodeId) {
+          nextPeer = other;
+          break;
+        }
+      }
+      if (!nextPeer) {
+        const errReply = wrapOnionReply({ ok: false, error: 'NEXT_HOP_UNAVAILABLE' }, peeled.replyKey, { isWrapped: false });
+        this.sendToPeer(peer, 'ONION_REPLY', { hopId, reply: errReply });
+        return;
+      }
+      const nextHopId = crypto.randomBytes(16).toString('hex');
+      this._prunePendingOnionRelays();
+      this.pendingOnionRelays.set(nextHopId, {
+        fromPeerId: peer.id,
+        inboundHopId: hopId,
+        replyKey: peeled.replyKey,
+        createdAt: Date.now(),
+      });
+      this.sendToPeer(nextPeer, 'ONION_CELL', { hopId: nextHopId, cell: peeled.cell });
+      this.stats.onionRelayed += 1;
+      return;
+    }
+
+    if (peeled.kind === 'EXIT') {
+      let resObj;
+      try {
+        resObj = this._executeOnionExitRequest(peeled.request);
+      } catch (_err) {
+        resObj = { ok: false, error: 'ONION_EXIT_ERROR' };
+      }
+      const encryptedReply = wrapOnionReply(resObj, peeled.replyKey, { isWrapped: false });
+      this._sendResponseWithLatency(peer, 'ONION_REPLY', { hopId, reply: encryptedReply });
+      this.stats.onionServed += 1;
+    }
+  }
+
+  _handleOnionReply(peer, payload) {
+    const hopId = payload && typeof payload.hopId === 'string' ? payload.hopId : '';
+    if (!/^[a-f0-9]{16,64}$/.test(hopId) || !payload.reply) {
+      this.stats.onionRejected += 1;
+      return;
+    }
+
+    const waiter = this.pendingOnionWaiters.get(hopId);
+    if (waiter) {
+      this.pendingOnionWaiters.delete(hopId);
+      clearTimeout(waiter.timer);
+      try {
+        const response = unwrapOnionReply(payload.reply, waiter.replyKeys);
+        waiter.resolve({ response, hops: waiter.pathNodeIds.length, pathNodeIds: waiter.pathNodeIds });
+      } catch (err) {
+        this.stats.onionRejected += 1;
+        waiter.reject(new Error(`Failed to unwrap onion reply: ${err.message}`));
+      }
+      return;
+    }
+
+    this._prunePendingOnionRelays();
+    const relay = this.pendingOnionRelays.get(hopId);
+    if (relay) {
+      this.pendingOnionRelays.delete(hopId);
+      const backPeer = this.peers.get(relay.fromPeerId);
+      if (backPeer && !backPeer.closed) {
+        const wrapped = wrapOnionReply(payload.reply, relay.replyKey, { isWrapped: true });
+        this.sendToPeer(backPeer, 'ONION_REPLY', { hopId: relay.inboundHopId, reply: wrapped });
+        this.stats.relayedMessages += 1;
+      } else if (Buffer.isBuffer(relay.replyKey)) {
+        relay.replyKey.fill(0);
+      }
+    }
+  }
+
+  async onionRequest(exitRequest, { targetNodeId = null, maxHops = ONION_MAX_HOPS, timeoutMs = 10000 } = {}) {
+    const connected = [];
+    for (const p of this.peers.values()) {
+      if (!p.closed && p.handshaked && p.nodeId && validateOnionPublicKey(p.onionPublicKey)) {
+        connected.push({ nodeId: p.nodeId, onionPublicKey: p.onionPublicKey, peer: p });
+      }
+    }
+    if (connected.length === 0) {
+      throw new Error('No onion-capable connected peers available');
+    }
+
+    const candidatesMap = new Map();
+    for (const c of connected) {
+      candidatesMap.set(c.nodeId, { nodeId: c.nodeId, onionPublicKey: c.onionPublicKey });
+    }
+    for (const kp of this.knownPeers.values()) {
+      if (!candidatesMap.has(kp.nodeId) && validateOnionPublicKey(kp.onionPublicKey)) {
+        candidatesMap.set(kp.nodeId, { nodeId: kp.nodeId, onionPublicKey: kp.onionPublicKey });
+      }
+    }
+
+    const pathHops = selectOnionPath(Array.from(candidatesMap.values()), targetNodeId, {
+      maxHops,
+      excludeNodeIds: [this.nodeId],
+    });
+    if (pathHops.length === 0) {
+      throw new Error('Unable to construct onion circuit to requested target');
+    }
+
+    // Ensure first hop is directly connected (if not, swap a directly connected peer into position 0)
+    const connectedById = new Map(connected.map((c) => [c.nodeId, c]));
+    let finalPath = pathHops;
+    if (!connectedById.has(finalPath[0].nodeId)) {
+      const idx = finalPath.findIndex((h) => connectedById.has(h.nodeId));
+      if (idx !== -1 && idx < finalPath.length - 1) {
+        finalPath = [finalPath[idx], ...finalPath.slice(0, idx), ...finalPath.slice(idx + 1)];
+      } else {
+        const directEntry = connected[crypto.randomInt(0, connected.length)];
+        const rest = finalPath.filter((h) => h.nodeId !== directEntry.nodeId);
+        finalPath = [{ nodeId: directEntry.nodeId, onionPublicKey: directEntry.onionPublicKey }, ...rest].slice(0, maxHops);
+      }
+    }
+
+    const entryPeer = connectedById.get(finalPath[0].nodeId).peer;
+    const packet = buildOnionPacket(finalPath, exitRequest, { maxHops });
+    const hopId = crypto.randomBytes(16).toString('hex');
+
+    const result = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const w = this.pendingOnionWaiters.get(hopId);
+        if (w) {
+          this.pendingOnionWaiters.delete(hopId);
+          for (const k of w.replyKeys) {
+            if (Buffer.isBuffer(k)) k.fill(0);
+          }
+          reject(new Error(`Onion circuit timeout (${timeoutMs}ms)`));
+        }
+      }, timeoutMs);
+      timer.unref();
+
+      this.pendingOnionWaiters.set(hopId, {
+        replyKeys: packet.replyKeys,
+        pathNodeIds: packet.pathNodeIds,
+        timer,
+        resolve,
+        reject,
+      });
+
+      const sent = this.sendToPeer(entryPeer, 'ONION_CELL', { hopId, cell: packet.cell });
+      if (!sent) {
+        clearTimeout(timer);
+        this.pendingOnionWaiters.delete(hopId);
+        for (const k of packet.replyKeys) {
+          if (Buffer.isBuffer(k)) k.fill(0);
+        }
+        reject(new Error('Failed to send onion cell to entry peer'));
+      }
+    });
+
+    this.stats.onionCircuitsBuilt += 1;
+    return result;
+  }
+
   getPeers() {
     const list = [];
     for (const peer of this.peers.values()) {
@@ -3167,6 +3510,7 @@ class P2PNode extends EventEmitter {
       const item = {
         nodeId: kp.nodeId,
         publicKey: kp.publicKey,
+        onionPublicKey: kp.onionPublicKey || null,
         chainHeight: kp.chainHeight,
         region: kp.region,
         rttMs: kp.rttMs,
@@ -3230,6 +3574,11 @@ class P2PNode extends EventEmitter {
       rejectedPeerAddresses: this.stats.rejectedPeerAddresses,
       relayedMessages: this.stats.relayedMessages,
       chunkVerificationFailures: this.stats.chunkVerificationFailures,
+      onionCircuitsBuilt: this.stats.onionCircuitsBuilt,
+      onionRelayed: this.stats.onionRelayed,
+      onionServed: this.stats.onionServed,
+      onionRejected: this.stats.onionRejected,
+      onionPublicKey: this.onionPublicKey,
       chainHeight: this._getChainHeight(),
     };
   }
