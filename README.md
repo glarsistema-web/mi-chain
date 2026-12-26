@@ -82,6 +82,36 @@ node index.js gateway \
   ```
 - Si un gateway se apaga, las páginas `.chain` y los chunks siguen vivos en los nodos y cualquier visitante usa otro gateway federado de la lista.
 
+## Túnel inverso propio (`tunnel.js`) y DNS `.chain` independiente (`dns.js`)
+
+Sin depender de Cloudflare ni abrir puertos en routers domésticos:
+
+### 1. Servidor relay del túnel propio (en cualquier VPS comunitario)
+```sh
+node index.js relay --host 0.0.0.0 --relay-port 4400 --relay-domain systemgto.date --tls-key privkey.pem --tls-cert fullchain.pem
+```
+*(En pruebas locales agrega `--local` y omite `--tls-key`/`--tls-cert`.)*
+
+### 2. Nodo doméstico conectado hacia uno o varios relays (failover automático por RTT)
+```sh
+node index.js gateway \
+  --port 3005 \
+  --gateway-port 4002 \
+  --gateway-domain systemgto.date \
+  --tunnel-relays wss://relay1.ejemplo.com/tunnel,wss://relay2.ejemplo.org/tunnel \
+  --peers ws://IP_BOOTSTRAP:3001
+```
+El túnel solo reenvía `GET`/`HEAD` hacia el gateway de solo lectura (`127.0.0.1:4002`), nunca a la API privada (`4001`), y bloquea `?key=`, escrituras y cabeceras maliciosas.
+
+### 3. Servidor DNS UDP `.chain` independiente (RFC 1035)
+```sh
+# Leyendo chain.json local (solo lectura) o consultando gateways federados (--dns-sources)
+node index.js dns --dns-port 5353 --gateway-ip 127.0.0.1 --dns-sources http://127.0.0.1:4002
+```
+- Registro **`A`**: devuelve la IP del gateway (nunca la IP del dueño del dominio).
+- Registro **`TXT`**: devuelve `contentHash=<SHA256> block=<idx> public=<true|false>`.
+- Dominios `.chain` inexistentes devuelven `NXDOMAIN` (sin fugas al DNS externo). Dominios que no son `.chain` devuelven `REFUSED` salvo que habilites `--upstream-dns 1.1.1.1:53`.
+
 ## Requisitos mínimos
 
 - 1 vCPU, 256–512 MB de RAM (recomendado 1 GB) y ~100 MB de disco (+ espacio para archivos cifrados).
