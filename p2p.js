@@ -1,0 +1,2889 @@
+'use strict';
+
+const http = require('http');
+const crypto = require('crypto');
+const EventEmitter = require('events');
+
+const {
+  Wallet,
+  deriveNodeId,
+  validatePublicKey,
+  createHandshakeChallenge,
+  verifySignature,
+} = require('./wallet');
+const {
+  assertSafeHash,
+  sanitizeFileName,
+  sha256,
+} = require('./storage');
+
+const PROTOCOL_VERSION = 'p2p-chain/1';
+const WS_GUID = '258EAFA5-E914-47DA-95CA-95AB0DC5B95B';
+const DEFAULT_MAX_PAYLOAD_BYTES = 5 * 1024 * 1024;
+const MAX_SEEN_MESSAGES = 5000;
+const MAX_KNOWN_PEERS = 200;
+const MAX_KNOWN_NODE_KEYS = 2000;
+const MAX_PENDING_RELAYS = 2000;
+const RELAY_TTL_MS = 10000;
+const DIAL_BACKOFF_MS = 15000;
+const MAX_PENDING_PINGS = 20;
+
+const OPCODES = Object.freeze({
+  CONTINUATION: 0x00,
+  TEXT: 0x01,
+  BINARY: 0x02,
+  CLOSE: 0x08,
+  PING: 0x09,
+  PONG: 0x0a,
+});
+
+const DEFAULT_RATE_LIMIT = Object.freeze({
+  maxMessages: 120,
+  maxBytes: 20 * 1024 * 1024,
+  windowMs: 10000,
+  maxViolations: 5,
+});
+
+const ALLOWED_MESSAGE_TYPES = Object.freeze(new Set([
+  'HELLO',
+  'HELLO_ACK',
+  'ERROR',
+  'RATE_LIMIT',
+  'GET_CHAIN',
+  'CHAIN',
+  'GET_BLOCK',
+  'BLOCK',
+  'NEW_TX',
+  'NEW_BLOCK',
+  'NEW_MANIFEST',
+  'GET_MANIFEST',
+  'MANIFEST',
+  'NEW_CHUNK',
+  'GET_CHUNK',
+  'CHUNK',
+  'PEER_EXCHANGE',
+]));
+
+const FORBIDDEN_PAYLOAD_KEYS = Object.freeze(new Set([
+  'cmd',
+  'command',
+  'exec',
+  'shell',
+  'eval',
+  'spawn',
+  'script',
+  'code',
+  'filepath',
+  'fullpath',
+  'abspath',
+  'directory',
+  'cwd',
+  'homedir',
+  'home',
+  'username',
+  'whoami',
+  'env',
+  'process',
+  'os',
+  'osinfo',
+  'systeminfo',
+  'sysinfo',
+  'platform',
+  'arch',
+  'hostname',
+  'networkinterfaces',
+  'interfaces',
+  'localip',
+  'privateip',
+  'realip',
+  'ipv4',
+  'ipv6',
+  'ipaddress',
+]));
+
+const REGION_RE = /^[a-zA-Z0-9_-]{1,16}$/;
+const IPV4_STRICT_RE = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/;
+
+function sanitizeRegion(region) {
+  if (typeof region !== 'string') return null;
+  const trimmed = region.trim();
+  return REGION_RE.test(trimmed) ? trimmed : null;
+}
+
+function normalizeForbiddenKey(key) {
+  return String(key).toLowerCase().replace(/[_-]/g, '');
+}
+
+function expandIPv6Groups(addr) {
+  const clean = addr.split('%')[0].toLowerCase();
+  const parts = clean.split('::');
+  if (parts.length > 2) return null;
+
+  const parseSide = (side) => {
+    if (!side) return [];
+    const tokens = side.split(':');
+    const groups = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (tok.includes('.')) {
+        if (!IPV4_STRICT_RE.test(tok) || i !== tokens.length - 1) return null;
+        const oct = tok.split('.').map(Number);
+        groups.push((oct[0] << 8) | oct[1], (oct[2] << 8) | oct[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        groups.push(parseInt(tok, 16));
+      }
+    }
+    return groups;
+  };
+
+  const left = parseSide(parts[0]);
+  if (!left) return null;
+  if (parts.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parseSide(parts[1]);
+  if (!right) return null;
+  const missing = 8 - left.length - right.length;
+  if (missing < 0) return null;
+  return [...left, ...new Array(missing).fill(0), ...right];
+}
+
+function isPrivateOrLocalIPv4Octets(a, b) {
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10
+  if (a === 127) return true; // 127.0.0.0/8
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a >= 224 && a <= 239) return true; // 224.0.0.0/4 multicast
+  if (a >= 240) return true; // 240.0.0.0/4 & 255.255.255.255
+  return false;
+}
+
+function isPrivateOrLocalHost(host) {
+  if (typeof host !== 'string') return true;
+  let norm = host.trim().toLowerCase();
+  if (!norm) return true;
+  if (norm.startsWith('[') && norm.endsWith(']')) {
+    norm = norm.slice(1, -1);
+  }
+  norm = norm.replace(/\.+$/, '');
+  if (!norm) return true;
+
+  if (
+    norm === 'localhost' ||
+    norm.endsWith('.localhost') ||
+    norm.endsWith('.local') ||
+    norm.endsWith('.internal')
+  ) {
+    return true;
+  }
+
+  if (norm.includes(':')) {
+    const groups = expandIPv6Groups(norm);
+    if (!groups) return true;
+    const allZero = groups.every((g) => g === 0);
+    if (allZero) return true; // ::
+    const isLoopback = groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
+    if (isLoopback) return true; // ::1
+    const isMappedV4 =
+      groups[0] === 0 &&
+      groups[1] === 0 &&
+      groups[2] === 0 &&
+      groups[3] === 0 &&
+      groups[4] === 0 &&
+      groups[5] === 0xffff;
+    if (isMappedV4) {
+      const a = (groups[6] >> 8) & 0xff;
+      const b = groups[6] & 0xff;
+      return isPrivateOrLocalIPv4Octets(a, b);
+    }
+    if ((groups[0] & 0xfe00) === 0xfc00) return true; // fc00::/7
+    if ((groups[0] & 0xffc0) === 0xfe80) return true; // fe80::/10
+    if ((groups[0] & 0xff00) === 0xff00) return true; // multicast
+    return false;
+  }
+
+  if (IPV4_STRICT_RE.test(norm)) {
+    const [a, b] = norm.split('.').map(Number);
+    return isPrivateOrLocalIPv4Octets(a, b);
+  }
+
+  // Block disguised/non-canonical numeric IPv4 literals (e.g. 127.1, 0x7f000001, 2130706433)
+  if (/^(?:\d+|0x[0-9a-f]+)(?:\.(?:\d+|0x[0-9a-f]+))*$/i.test(norm)) {
+    return true;
+  }
+
+  return false;
+}
+
+function isAuthorizedPeerEndpoint(urlStr, { localMode = false } = {}) {
+  if (typeof urlStr !== 'string') return false;
+  const trimmed = urlStr.trim();
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) return false;
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch (_err) {
+    return false;
+  }
+
+  if (parsed.protocol !== 'ws:') return false;
+  if (parsed.username || parsed.password) return false;
+  if (parsed.search || parsed.hash) return false;
+  if (parsed.pathname !== '' && parsed.pathname !== '/') return false;
+  if (!/^\d+$/.test(parsed.port)) return false;
+  const port = Number(parsed.port);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
+
+  const host = parsed.hostname;
+  if (!host || host.includes(':') || host.startsWith('[')) return false;
+  const isStrictV4 = IPV4_STRICT_RE.test(host);
+  const isDomain = /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/i.test(host) && !host.includes('..');
+  if (!isStrictV4 && !isDomain) return false;
+
+  // Reject disguised numeric/hex IPv4 literals
+  if (!isStrictV4 && /^(?:\d+|0x[0-9a-f]+)(?:\.(?:\d+|0x[0-9a-f]+))*$/i.test(host)) {
+    return false;
+  }
+
+  if (!localMode && isPrivateOrLocalHost(host)) {
+    return false;
+  }
+  return true;
+}
+
+function hasForbiddenKeyRecursive(value, depth = 0, seen = new WeakSet()) {
+  if (value === null || typeof value !== 'object') return null;
+  if (depth > 20) return 'MAX_DEPTH_EXCEEDED';
+  if (seen.has(value)) return null;
+  seen.add(value);
+
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = hasForbiddenKeyRecursive(item, depth + 1, seen);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  for (const key of Object.keys(value)) {
+    if (FORBIDDEN_PAYLOAD_KEYS.has(normalizeForbiddenKey(key))) {
+      return key;
+    }
+    const found = hasForbiddenKeyRecursive(value[key], depth + 1, seen);
+    if (found) return found;
+  }
+  return null;
+}
+
+function validateIncomingMessageSecurity(msg) {
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    return { valid: false, reason: 'INVALID_MESSAGE', detail: 'Message must be a JSON object' };
+  }
+  if (typeof msg.type !== 'string' || !ALLOWED_MESSAGE_TYPES.has(msg.type)) {
+    return { valid: false, reason: 'DISALLOWED_MESSAGE_TYPE', detail: 'Message type is not allowed' };
+  }
+
+  const payload = msg.payload === undefined ? {} : msg.payload;
+  if (payload === null || typeof payload !== 'object') {
+    return { valid: false, reason: 'INVALID_PAYLOAD', detail: 'Payload must be an object or array' };
+  }
+
+  const forbiddenKey = hasForbiddenKeyRecursive(payload);
+  if (forbiddenKey) {
+    return {
+      valid: false,
+      reason: 'FORBIDDEN_PAYLOAD_KEY',
+      detail: 'Payload contains a disallowed key',
+    };
+  }
+
+  if (msg.type === 'GET_CHUNK' || msg.type === 'CHUNK' || msg.type === 'NEW_CHUNK') {
+    try {
+      assertSafeHash(payload.hash, 'hash');
+    } catch (_err) {
+      return { valid: false, reason: 'INVALID_CHUNK_HASH', detail: 'Chunk hash must be 64 lowercase hex characters' };
+    }
+  }
+
+  if (msg.type === 'GET_MANIFEST' || msg.type === 'MANIFEST' || msg.type === 'NEW_MANIFEST') {
+    try {
+      assertSafeHash(payload.contentHash, 'contentHash');
+    } catch (_err) {
+      return { valid: false, reason: 'INVALID_CONTENT_HASH', detail: 'contentHash must be 64 lowercase hex characters' };
+    }
+    if (msg.type === 'MANIFEST' || msg.type === 'NEW_MANIFEST') {
+      if (!payload.manifest || typeof payload.manifest !== 'object') {
+        return { valid: false, reason: 'INVALID_MANIFEST', detail: 'Manifest object is required' };
+      }
+      const fName = payload.manifest.fileName;
+      if (
+        typeof fName !== 'string' ||
+        fName.length === 0 ||
+        fName.length > 255 ||
+        sanitizeFileName(fName) !== fName
+      ) {
+        return { valid: false, reason: 'INVALID_MANIFEST_FILENAME', detail: 'Manifest fileName is unsafe' };
+      }
+    }
+  }
+
+  if (msg.type === 'GET_BLOCK' && payload.hash !== undefined && payload.hash !== null) {
+    try {
+      assertSafeHash(payload.hash, 'hash');
+    } catch (_err) {
+      return { valid: false, reason: 'INVALID_BLOCK_HASH', detail: 'Block hash must be 64 lowercase hex characters' };
+    }
+  }
+
+  return { valid: true, reason: null, detail: null };
+}
+
+function computeAcceptKey(secWebSocketKey) {
+  return crypto
+    .createHash('sha1')
+    .update(String(secWebSocketKey) + WS_GUID, 'utf8')
+    .digest('base64');
+}
+
+function encodeFrame(payload, { opcode = OPCODES.TEXT, fin = true, masked = false, maskKey = null } = {}) {
+  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload ?? ''), 'utf8');
+  const len = data.length;
+
+  let headerLen = 2;
+  if (len > 65535) {
+    headerLen = 10;
+  } else if (len > 125) {
+    headerLen = 4;
+  }
+
+  const maskLen = masked ? 4 : 0;
+  const header = Buffer.allocUnsafe(headerLen + maskLen);
+  header[0] = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+
+  const maskBit = masked ? 0x80 : 0x00;
+  if (len <= 125) {
+    header[1] = maskBit | len;
+  } else if (len <= 65535) {
+    header[1] = maskBit | 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header[1] = maskBit | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+
+  if (!masked) {
+    return Buffer.concat([header, data]);
+  }
+
+  const key = maskKey
+    ? (Buffer.isBuffer(maskKey) ? maskKey : Buffer.from(maskKey))
+    : crypto.randomBytes(4);
+  if (key.length !== 4) {
+    throw new Error('WebSocket maskKey must be exactly 4 bytes');
+  }
+  key.copy(header, headerLen);
+
+  const maskedPayload = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i += 1) {
+    maskedPayload[i] = data[i] ^ key[i & 3];
+  }
+  return Buffer.concat([header, maskedPayload]);
+}
+
+function encodeCloseFrame(code = 1000, reason = '', masked = false) {
+  const reasonBuf = Buffer.from(String(reason || ''), 'utf8').subarray(0, 123);
+  const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
+  payload.writeUInt16BE(code, 0);
+  reasonBuf.copy(payload, 2);
+  return encodeFrame(payload, { opcode: OPCODES.CLOSE, fin: true, masked });
+}
+
+function decodeFrames(buffer, { maxPayloadBytes = DEFAULT_MAX_PAYLOAD_BYTES, expectMasked = null } = {}) {
+  const frames = [];
+  let offset = 0;
+  const bufLen = buffer.length;
+  const maxBig = BigInt(maxPayloadBytes);
+
+  while (offset + 2 <= bufLen) {
+    const first = buffer[offset];
+    const second = buffer[offset + 1];
+
+    const fin = (first & 0x80) !== 0;
+    const rsv = (first & 0x70) >> 4;
+    const opcode = first & 0x0f;
+    const masked = (second & 0x80) !== 0;
+    let payloadLen = second & 0x7f;
+
+    if (rsv !== 0) {
+      return {
+        frames,
+        remaining: Buffer.alloc(0),
+        error: { code: 1002, reason: 'Non-zero RSV bits not supported' },
+      };
+    }
+
+    if (expectMasked === true && !masked) {
+      return {
+        frames,
+        remaining: Buffer.alloc(0),
+        error: { code: 1002, reason: 'Client frames must be masked' },
+      };
+    }
+
+    if (expectMasked === false && masked) {
+      return {
+        frames,
+        remaining: Buffer.alloc(0),
+        error: { code: 1002, reason: 'Server frames must not be masked' },
+      };
+    }
+
+    let headerLen = 2;
+    if (payloadLen === 126) {
+      if (offset + 4 > bufLen) break;
+      payloadLen = buffer.readUInt16BE(offset + 2);
+      headerLen = 4;
+    } else if (payloadLen === 127) {
+      if (offset + 10 > bufLen) break;
+      const bigLen = buffer.readBigUInt64BE(offset + 2);
+      if ((bigLen & 0x8000000000000000n) !== 0n) {
+        return {
+          frames,
+          remaining: Buffer.alloc(0),
+          error: { code: 1002, reason: 'Invalid 64-bit frame length MSB' },
+        };
+      }
+      if (bigLen > maxBig) {
+        return {
+          frames,
+          remaining: Buffer.alloc(0),
+          error: { code: 1009, reason: `Payload exceeds maxPayloadBytes (${maxPayloadBytes})` },
+        };
+      }
+      payloadLen = Number(bigLen);
+      headerLen = 10;
+    }
+
+    if (payloadLen > maxPayloadBytes) {
+      return {
+        frames,
+        remaining: Buffer.alloc(0),
+        error: { code: 1009, reason: `Payload exceeds maxPayloadBytes (${maxPayloadBytes})` },
+      };
+    }
+
+    const isControl = opcode >= 0x08;
+    if (isControl) {
+      if (!fin) {
+        return {
+          frames,
+          remaining: Buffer.alloc(0),
+          error: { code: 1002, reason: 'Fragmented control frame' },
+        };
+      }
+      if (payloadLen > 125) {
+        return {
+          frames,
+          remaining: Buffer.alloc(0),
+          error: { code: 1002, reason: 'Control frame payload exceeds 125 bytes' },
+        };
+      }
+    }
+
+    const maskLen = masked ? 4 : 0;
+    const totalLen = headerLen + maskLen + payloadLen;
+    if (offset + totalLen > bufLen) {
+      break;
+    }
+
+    const payloadStart = offset + headerLen + maskLen;
+    let payload;
+    if (masked) {
+      const maskOffset = offset + headerLen;
+      payload = Buffer.allocUnsafe(payloadLen);
+      for (let i = 0; i < payloadLen; i += 1) {
+        payload[i] = buffer[payloadStart + i] ^ buffer[maskOffset + (i & 3)];
+      }
+    } else {
+      payload = Buffer.from(buffer.subarray(payloadStart, payloadStart + payloadLen));
+    }
+
+    frames.push({ fin, rsv, opcode, masked, payload });
+    offset += totalLen;
+  }
+
+  return {
+    frames,
+    remaining: offset < bufLen ? Buffer.from(buffer.subarray(offset)) : Buffer.alloc(0),
+    error: null,
+  };
+}
+
+function normalizePeerUrl(target, defaultHost = '127.0.0.1') {
+  if (typeof target === 'number' && Number.isInteger(target) && target > 0 && target <= 65535) {
+    return `ws://${defaultHost}:${target}`;
+  }
+  const raw = String(target || '').trim();
+  if (!raw) {
+    throw new Error('Invalid peer target');
+  }
+  if (/^\d+$/.test(raw)) {
+    const port = Number(raw);
+    if (port < 1 || port > 65535) throw new Error(`Invalid peer port: ${raw}`);
+    return `ws://${defaultHost}:${port}`;
+  }
+  return raw.includes('://') ? raw : `ws://${raw}`;
+}
+
+class P2PNode extends EventEmitter {
+  constructor({
+    host = '127.0.0.1',
+    port = 3001,
+    wallet = null,
+    nodeId = null,
+    networkId = 'local-ipv4-testnet',
+    blockchain,
+    storage,
+    rateLimit = {},
+    maxPayloadBytes = DEFAULT_MAX_PAYLOAD_BYTES,
+    logger = console,
+    localMode = false,
+    region = null,
+    simulatedLatencyMs = 0,
+    autoConnectDiscovered = true,
+    maxPeers = 16,
+    maxRelayTtl = 3,
+    pingIntervalMs = 5000,
+    peerExchangeIntervalMs = 10000,
+    peerTtlMs = 60000,
+  } = {}) {
+    super();
+
+    if (!blockchain) {
+      throw new Error('P2PNode requires a blockchain instance');
+    }
+    if (!storage) {
+      throw new Error('P2PNode requires a storage instance');
+    }
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      throw new Error(`Invalid P2P port: ${port}`);
+    }
+    if (!Number.isInteger(maxPayloadBytes) || maxPayloadBytes <= 0) {
+      throw new Error(`Invalid maxPayloadBytes: ${maxPayloadBytes}`);
+    }
+
+    this.host = String(host || '127.0.0.1');
+    this.port = port;
+    this.wallet = wallet || Wallet.generate();
+    this.publicKey = this.wallet.publicKey;
+    const derivedNodeId = deriveNodeId(this.publicKey);
+    if (nodeId !== null && nodeId !== undefined && String(nodeId) !== derivedNodeId) {
+      throw new Error(`nodeId must match deriveNodeId(publicKey) (${derivedNodeId})`);
+    }
+    this.nodeId = derivedNodeId;
+    this.networkId = String(networkId || 'local-ipv4-testnet');
+    this.blockchain = blockchain;
+    this.storage = storage;
+    this.maxPayloadBytes = maxPayloadBytes;
+    this.logger = logger || { log() {}, warn() {}, error() {}, info() {} };
+
+    this.localMode = Boolean(localMode);
+    this.region = sanitizeRegion(region);
+    this.simulatedLatencyMs =
+      typeof simulatedLatencyMs === 'number' && Number.isFinite(simulatedLatencyMs) && simulatedLatencyMs >= 0
+        ? Math.floor(simulatedLatencyMs)
+        : 0;
+    this.autoConnectDiscovered = Boolean(autoConnectDiscovered);
+    this.maxPeers = Number.isInteger(maxPeers) && maxPeers > 0 ? maxPeers : 16;
+    this.maxRelayTtl = Number.isInteger(maxRelayTtl) && maxRelayTtl >= 0 ? maxRelayTtl : 3;
+    this.pingIntervalMs = Number.isInteger(pingIntervalMs) && pingIntervalMs > 0 ? pingIntervalMs : 5000;
+    this.peerExchangeIntervalMs =
+      Number.isInteger(peerExchangeIntervalMs) && peerExchangeIntervalMs > 0 ? peerExchangeIntervalMs : 10000;
+    this.peerTtlMs = Number.isInteger(peerTtlMs) && peerTtlMs > 0 ? peerTtlMs : 60000;
+
+    this.rateLimitConfig = {
+      maxMessages: Number.isInteger(rateLimit.maxMessages) && rateLimit.maxMessages > 0
+        ? rateLimit.maxMessages
+        : DEFAULT_RATE_LIMIT.maxMessages,
+      maxBytes: Number.isInteger(rateLimit.maxBytes) && rateLimit.maxBytes > 0
+        ? rateLimit.maxBytes
+        : DEFAULT_RATE_LIMIT.maxBytes,
+      windowMs: Number.isInteger(rateLimit.windowMs) && rateLimit.windowMs > 0
+        ? rateLimit.windowMs
+        : DEFAULT_RATE_LIMIT.windowMs,
+      maxViolations: Number.isInteger(rateLimit.maxViolations) && rateLimit.maxViolations > 0
+        ? rateLimit.maxViolations
+        : DEFAULT_RATE_LIMIT.maxViolations,
+    };
+
+    this.server = null;
+    this.running = false;
+    this.peers = new Map();
+    this.knownNodeKeys = new Map();
+    this.knownPeers = new Map();
+    this.dialBackoff = new Map();
+    this.pendingRelays = new Map();
+    this.pendingChunkWaiters = new Map();
+    this.pendingManifestWaiters = new Map();
+    this.rateLimits = new Map();
+    this.seenMessages = new Map();
+    this.activeTimers = new Set();
+    this.peerExchangeTimer = null;
+    this.nextPeerSeq = 1;
+
+    this.stats = {
+      messagesReceived: 0,
+      messagesSent: 0,
+      bytesReceived: 0,
+      bytesSent: 0,
+      rateLimitedCount: 0,
+      invalidMessages: 0,
+      securityBlockedCount: 0,
+      rejectedPeerAddresses: 0,
+      relayedMessages: 0,
+      chunkVerificationFailures: 0,
+    };
+  }
+
+  _trackTimeout(fn, delayMs) {
+    const t = setTimeout(() => {
+      this.activeTimers.delete(t);
+      if (this.running) {
+        fn();
+      }
+    }, delayMs);
+    t.unref();
+    this.activeTimers.add(t);
+    return t;
+  }
+
+  _clearAllTimers() {
+    if (this.peerExchangeTimer) {
+      clearInterval(this.peerExchangeTimer);
+      this.peerExchangeTimer = null;
+    }
+    for (const t of this.activeTimers) {
+      clearTimeout(t);
+      clearInterval(t);
+    }
+    this.activeTimers.clear();
+  }
+
+  _markSeen(msgId) {
+    if (!msgId || typeof msgId !== 'string') return false;
+    if (this.seenMessages.has(msgId)) return true;
+    this.seenMessages.set(msgId, Date.now());
+    if (this.seenMessages.size > MAX_SEEN_MESSAGES) {
+      const oldest = this.seenMessages.keys().next().value;
+      if (oldest !== undefined) this.seenMessages.delete(oldest);
+    }
+    return false;
+  }
+
+  _getGenesisHash() {
+    if (this.blockchain && Array.isArray(this.blockchain.chain) && this.blockchain.chain[0]) {
+      return this.blockchain.chain[0].hash;
+    }
+    return '';
+  }
+
+  _getChainHeight() {
+    const latest = this.blockchain.getLatestBlock();
+    return latest ? latest.index : 0;
+  }
+
+  _getLocalAdvertisableEndpoint() {
+    if (!this.port || this.port <= 0) return null;
+    if (!this.localMode && isPrivateOrLocalHost(this.host)) return null;
+    const candidate = `ws://${this.host}:${this.port}`;
+    return isAuthorizedPeerEndpoint(candidate, { localMode: this.localMode }) ? candidate : null;
+  }
+
+  _getHandshakePayload() {
+    const challenge = createHandshakeChallenge();
+    const signingObj = {
+      protocol: PROTOCOL_VERSION,
+      nodeId: this.nodeId,
+      networkId: this.networkId,
+      genesisHash: this._getGenesisHash(),
+      difficulty: this.blockchain.difficulty,
+      challenge,
+    };
+    const signature = this.wallet.sign(signingObj);
+    const payload = {
+      protocol: PROTOCOL_VERSION,
+      nodeId: this.nodeId,
+      publicKey: this.publicKey,
+      challenge,
+      signature,
+      networkId: this.networkId,
+      chainHeight: this._getChainHeight(),
+      genesisHash: signingObj.genesisHash,
+      difficulty: this.blockchain.difficulty,
+      region: this.region,
+    };
+    const endpoint = this._getLocalAdvertisableEndpoint();
+    if (endpoint) {
+      payload.endpoint = endpoint;
+    }
+    return payload;
+  }
+
+  _peerSummary(peer) {
+    return {
+      id: peer.id,
+      nodeId: peer.nodeId,
+      publicKey: peer.publicKey,
+      region: peer.region,
+      direction: peer.isClient ? 'outbound' : 'inbound',
+      handshaked: peer.handshaked,
+      chainHeight: peer.remoteChainHeight,
+      rttMs: peer.rttMs !== null ? Number(peer.rttMs.toFixed(3)) : null,
+      lastRttMs: peer.lastRttMs !== null ? Number(peer.lastRttMs.toFixed(3)) : null,
+      minRttMs: peer.minRttMs !== null ? Number(peer.minRttMs.toFixed(3)) : null,
+      pingCount: peer.pingCount,
+      connectedAt: peer.connectedAt,
+      violations: peer.violations,
+    };
+  }
+
+  _recordKnownNodeKey(nodeId, publicKey) {
+    if (this.knownNodeKeys.has(nodeId)) {
+      return this.knownNodeKeys.get(nodeId) === publicKey;
+    }
+    if (this.knownNodeKeys.size >= MAX_KNOWN_NODE_KEYS) {
+      const oldest = this.knownNodeKeys.keys().next().value;
+      if (oldest !== undefined) this.knownNodeKeys.delete(oldest);
+    }
+    this.knownNodeKeys.set(nodeId, publicKey);
+    return true;
+  }
+
+  _pruneKnownPeers(now = Date.now()) {
+    const cutoff = now - this.peerTtlMs;
+    for (const [nId, entry] of this.knownPeers.entries()) {
+      if (entry.lastSeen < cutoff) {
+        this.knownPeers.delete(nId);
+      }
+    }
+    while (this.knownPeers.size > MAX_KNOWN_PEERS) {
+      let oldestKey = null;
+      let oldestTs = Infinity;
+      for (const [k, v] of this.knownPeers.entries()) {
+        if (v.lastSeen < oldestTs) {
+          oldestTs = v.lastSeen;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey === null) break;
+      this.knownPeers.delete(oldestKey);
+    }
+  }
+
+  _prunePendingRelays(now = Date.now()) {
+    const cutoff = now - RELAY_TTL_MS;
+    for (const [reqId, entry] of this.pendingRelays.entries()) {
+      if (entry.createdAt < cutoff) {
+        this.pendingRelays.delete(reqId);
+      }
+    }
+    while (this.pendingRelays.size > MAX_PENDING_RELAYS) {
+      const oldest = this.pendingRelays.keys().next().value;
+      if (oldest === undefined) break;
+      this.pendingRelays.delete(oldest);
+    }
+  }
+
+  _recordRelay(requestId, entry) {
+    if (typeof requestId !== 'string' || !requestId) return;
+    const now = Date.now();
+    this._prunePendingRelays(now);
+    this.pendingRelays.set(requestId, { ...entry, createdAt: now });
+  }
+
+  _takeRelay(requestId) {
+    if (typeof requestId !== 'string' || !requestId) return null;
+    const entry = this.pendingRelays.get(requestId);
+    if (!entry) return null;
+    this.pendingRelays.delete(requestId);
+    if (Date.now() - entry.createdAt > RELAY_TTL_MS) return null;
+    return entry;
+  }
+
+  _upsertKnownPeer(entry) {
+    if (!entry || typeof entry.nodeId !== 'string' || entry.nodeId === this.nodeId) return false;
+    if (!validatePublicKey(entry.publicKey)) return false;
+    if (entry.nodeId !== deriveNodeId(entry.publicKey)) {
+      this.stats.securityBlockedCount += 1;
+      return false;
+    }
+    if (!this._recordKnownNodeKey(entry.nodeId, entry.publicKey)) {
+      this.stats.securityBlockedCount += 1;
+      return false;
+    }
+
+    let endpoint = null;
+    if (typeof entry.endpoint === 'string' && entry.endpoint.trim()) {
+      if (isAuthorizedPeerEndpoint(entry.endpoint, { localMode: this.localMode })) {
+        endpoint = entry.endpoint.trim();
+      } else {
+        this.stats.rejectedPeerAddresses += 1;
+      }
+    }
+
+    const now = Date.now();
+    const existing = this.knownPeers.get(entry.nodeId);
+    const updated = {
+      nodeId: entry.nodeId,
+      publicKey: entry.publicKey,
+      chainHeight: Number.isInteger(entry.chainHeight) ? entry.chainHeight : (existing ? existing.chainHeight : 0),
+      region: sanitizeRegion(entry.region) || (existing ? existing.region : null),
+      rttMs: typeof entry.rttMs === 'number' && Number.isFinite(entry.rttMs) && entry.rttMs >= 0
+        ? Number(entry.rttMs.toFixed(3))
+        : (existing ? existing.rttMs : null),
+      lastSeen: Math.min(now, typeof entry.lastSeen === 'number' && Number.isFinite(entry.lastSeen) ? entry.lastSeen : now),
+      endpoint: endpoint || (existing ? existing.endpoint : null),
+    };
+    this.knownPeers.set(entry.nodeId, updated);
+    this._pruneKnownPeers(now);
+
+    if (!existing) {
+      this.emit('peer:discovered', { ...updated });
+    }
+    return true;
+  }
+
+  _isConnectedToNodeId(nodeId) {
+    for (const p of this.peers.values()) {
+      if (!p.closed && p.nodeId === nodeId) return true;
+    }
+    return false;
+  }
+
+  _isConnectedToEndpoint(endpoint) {
+    let parsed;
+    try {
+      parsed = new URL(endpoint);
+    } catch (_err) {
+      return false;
+    }
+    const targetPort = Number(parsed.port);
+    const targetHost = parsed.hostname;
+    for (const p of this.peers.values()) {
+      if (p.closed) continue;
+      if (p.endpoint === endpoint) return true;
+      if (p.remoteAddress === targetHost && (p.remotePort === targetPort || p.listenPort === targetPort)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _buildPeerExchangePayload(ttl = this.maxRelayTtl, hops = [this.nodeId]) {
+    const now = Date.now();
+    this._pruneKnownPeers(now);
+    const list = [];
+    const seenIds = new Set([this.nodeId]);
+
+    const selfEntry = {
+      nodeId: this.nodeId,
+      publicKey: this.publicKey,
+      chainHeight: this._getChainHeight(),
+      region: this.region,
+      rttMs: 0,
+      lastSeen: now,
+    };
+    const selfEp = this._getLocalAdvertisableEndpoint();
+    if (selfEp) selfEntry.endpoint = selfEp;
+    list.push(selfEntry);
+
+    for (const p of this.peers.values()) {
+      if (p.closed || !p.handshaked || !p.nodeId || seenIds.has(p.nodeId)) continue;
+      seenIds.add(p.nodeId);
+      const item = {
+        nodeId: p.nodeId,
+        publicKey: p.publicKey,
+        chainHeight: p.remoteChainHeight,
+        region: p.region,
+        rttMs: p.rttMs !== null ? Number(p.rttMs.toFixed(3)) : null,
+        lastSeen: p.lastPongAt || p.connectedAt,
+      };
+      if (p.endpoint && isAuthorizedPeerEndpoint(p.endpoint, { localMode: this.localMode })) {
+        item.endpoint = p.endpoint;
+      }
+      list.push(item);
+      if (list.length >= 50) break;
+    }
+
+    if (list.length < 50) {
+      for (const kp of this.knownPeers.values()) {
+        if (seenIds.has(kp.nodeId)) continue;
+        seenIds.add(kp.nodeId);
+        const item = {
+          nodeId: kp.nodeId,
+          publicKey: kp.publicKey,
+          chainHeight: kp.chainHeight,
+          region: kp.region,
+          rttMs: kp.rttMs,
+          lastSeen: kp.lastSeen,
+        };
+        if (kp.endpoint && isAuthorizedPeerEndpoint(kp.endpoint, { localMode: this.localMode })) {
+          item.endpoint = kp.endpoint;
+        }
+        list.push(item);
+        if (list.length >= 50) break;
+      }
+    }
+
+    return { peers: list, ttl, hops };
+  }
+
+  _sendPeerExchange(peer = null) {
+    const payload = this._buildPeerExchangePayload(this.maxRelayTtl, [this.nodeId]);
+    if (peer) {
+      if (!peer.closed && peer.handshaked) {
+        this.sendToPeer(peer, 'PEER_EXCHANGE', payload);
+      }
+      return;
+    }
+    this.broadcast('PEER_EXCHANGE', payload);
+  }
+
+  _sendPing(peer) {
+    if (!peer || peer.closed || peer.closing || !peer.socket || peer.socket.destroyed) return false;
+    const token = crypto.randomBytes(8);
+    const tokenHex = token.toString('hex');
+    if (peer.pendingPings.size >= MAX_PENDING_PINGS) {
+      const oldest = peer.pendingPings.keys().next().value;
+      if (oldest !== undefined) peer.pendingPings.delete(oldest);
+    }
+    peer.pendingPings.set(tokenHex, process.hrtime.bigint());
+    return this._sendRawFrame(peer, token, OPCODES.PING);
+  }
+
+  _startPeerPingTimer(peer) {
+    if (peer.pingTimer) return;
+    this._sendPing(peer);
+    peer.pingTimer = setInterval(() => {
+      if (!this.running || peer.closed || peer.closing) {
+        clearInterval(peer.pingTimer);
+        peer.pingTimer = null;
+        return;
+      }
+      this._sendPing(peer);
+    }, this.pingIntervalMs);
+    peer.pingTimer.unref();
+    this.activeTimers.add(peer.pingTimer);
+  }
+
+  _sendResponseWithLatency(peer, type, payload, msgId = null) {
+    if (this.simulatedLatencyMs > 0) {
+      this._trackTimeout(() => {
+        if (!peer.closed && !peer.closing) {
+          this.sendToPeer(peer, type, payload, msgId);
+        }
+      }, this.simulatedLatencyMs);
+      return true;
+    }
+    return this.sendToPeer(peer, type, payload, msgId);
+  }
+
+  async start() {
+    if (this.running) {
+      return { host: this.host, port: this.port, nodeId: this.nodeId };
+    }
+
+    this.server = http.createServer((req, res) => {
+      res.writeHead(426, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'WebSocket upgrade required', protocol: PROTOCOL_VERSION }));
+    });
+
+    this.server.on('upgrade', (req, socket, head) => {
+      this._handleUpgrade(req, socket, head);
+    });
+
+    this.server.on('clientError', (_err, socket) => {
+      if (socket && !socket.destroyed) {
+        socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      }
+    });
+
+    await new Promise((resolve, reject) => {
+      const onError = (err) => {
+        this.server.removeListener('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        this.server.removeListener('error', onError);
+        const addr = this.server.address();
+        if (addr && typeof addr === 'object') {
+          this.port = addr.port;
+        }
+        this.running = true;
+        resolve();
+      };
+      this.server.once('error', onError);
+      this.server.once('listening', onListening);
+      this.server.listen({ port: this.port, host: this.host, ipv6Only: false });
+    });
+
+    this.server.on('error', (err) => {
+      this.emit('error', err);
+    });
+
+    this.peerExchangeTimer = setInterval(() => {
+      if (!this.running) return;
+      this._pruneKnownPeers();
+      this._prunePendingRelays();
+      if (this.getPeers().some((p) => p.handshaked)) {
+        this._sendPeerExchange();
+      }
+    }, this.peerExchangeIntervalMs);
+    this.peerExchangeTimer.unref();
+
+    this.emit('listening', { host: this.host, port: this.port, nodeId: this.nodeId });
+    return { host: this.host, port: this.port, nodeId: this.nodeId };
+  }
+
+  async stop() {
+    this.running = false;
+    this._clearAllTimers();
+
+    for (const waiter of this.pendingChunkWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error('Node shutting down'));
+    }
+    this.pendingChunkWaiters.clear();
+
+    for (const waiter of this.pendingManifestWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error('Node shutting down'));
+    }
+    this.pendingManifestWaiters.clear();
+
+    this.pendingRelays.clear();
+
+    const peers = Array.from(this.peers.values());
+    for (const peer of peers) {
+      this._closePeer(peer, 1001, 'Node shutting down', true);
+    }
+    this.peers.clear();
+
+    if (this.server) {
+      const srv = this.server;
+      this.server = null;
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(), 2000);
+        timer.unref();
+        srv.close(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
+
+  _handleUpgrade(req, socket, head) {
+    socket.on('error', () => {
+      // Prevent unhandled socket errors from crashing the process
+    });
+
+    const upgrade = String(req.headers.upgrade || '').toLowerCase();
+    const connection = String(req.headers.connection || '').toLowerCase();
+    const version = String(req.headers['sec-websocket-version'] || '');
+    const key = req.headers['sec-websocket-key'];
+
+    if (
+      upgrade !== 'websocket' ||
+      !connection.includes('upgrade') ||
+      version !== '13' ||
+      typeof key !== 'string' ||
+      key.trim().length === 0
+    ) {
+      if (!socket.destroyed) {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+      }
+      return;
+    }
+
+    const accept = computeAcceptKey(key.trim());
+    const responseHeaders = [
+      'HTTP/1.1 101 Switching Protocols',
+      'Upgrade: websocket',
+      'Connection: Upgrade',
+      `Sec-WebSocket-Accept: ${accept}`,
+      '\r\n',
+    ].join('\r\n');
+
+    socket.setNoDelay(true);
+    socket.write(responseHeaders);
+
+    const peer = this._createPeer(socket, {
+      isClient: false,
+      remoteAddress: socket.remoteAddress || '127.0.0.1',
+      remotePort: socket.remotePort || 0,
+    });
+
+    this.sendToPeer(peer, 'HELLO', this._getHandshakePayload());
+
+    if (head && head.length > 0) {
+      this._onSocketData(peer, head);
+    }
+  }
+
+  _createPeer(socket, { isClient, remoteAddress, remotePort, endpoint = null }) {
+    const id = `peer-${this.nextPeerSeq++}`;
+    const addr = String(remoteAddress || '127.0.0.1').replace(/^::ffff:/, '');
+    const peer = {
+      id,
+      socket,
+      isClient: Boolean(isClient),
+      remoteAddress: addr,
+      remotePort: Number(remotePort) || 0,
+      listenPort: null,
+      endpoint,
+      nodeId: null,
+      publicKey: null,
+      region: null,
+      protocol: null,
+      networkId: null,
+      genesisHash: null,
+      difficulty: null,
+      remoteChainHeight: 0,
+      handshaked: false,
+      receivedHello: false,
+      closed: false,
+      closing: false,
+      violations: 0,
+      rateLimitKey: `${addr}:${Number(remotePort) || 0}`,
+      connectedAt: Date.now(),
+      lastPongAt: null,
+      rttMs: null,
+      lastRttMs: null,
+      minRttMs: null,
+      pingCount: 0,
+      pendingPings: new Map(),
+      pingTimer: null,
+      buffer: Buffer.alloc(0),
+      fragmentOpcode: null,
+      fragmentBuffers: [],
+      fragmentBytes: 0,
+      handshakeWaiter: null,
+    };
+
+    this.peers.set(id, peer);
+
+    socket.on('data', (chunk) => {
+      this._onSocketData(peer, chunk);
+    });
+
+    socket.on('error', () => {
+      this.emit('peer:error', { peerId: peer.id, nodeId: peer.nodeId, error: 'Socket error' });
+      this._cleanupPeer(peer, 1006, 'Socket error');
+    });
+
+    socket.on('close', () => {
+      this._cleanupPeer(peer, 1000, 'Socket closed');
+    });
+
+    socket.on('end', () => {
+      if (!peer.closed) {
+        this._cleanupPeer(peer, 1000, 'Remote ended connection');
+      }
+    });
+
+    this.emit('peer:connected', this._peerSummary(peer));
+    return peer;
+  }
+
+  async connectToPeer(target, { timeoutMs = 5000, waitForHandshake = true } = {}) {
+    const endpoint = normalizePeerUrl(target, this.host);
+
+    if (!isAuthorizedPeerEndpoint(endpoint, { localMode: this.localMode })) {
+      this.stats.rejectedPeerAddresses += 1;
+      throw new Error(`Unauthorized peer endpoint: ${endpoint}`);
+    }
+
+    const parsed = new URL(endpoint);
+    const hostname = parsed.hostname;
+    const port = Number(parsed.port);
+    const path = '/';
+
+    const isLocalHost = hostname === this.host || hostname === '127.0.0.1' || hostname === '0.0.0.0';
+    if (isLocalHost && port === this.port) {
+      return null;
+    }
+
+    for (const existing of this.peers.values()) {
+      if (existing.closed) continue;
+      if (
+        existing.endpoint === endpoint ||
+        (existing.remoteAddress === hostname && (existing.remotePort === port || existing.listenPort === port))
+      ) {
+        return this._peerSummary(existing);
+      }
+    }
+
+    const wsKey = crypto.randomBytes(16).toString('base64');
+    const expectedAccept = computeAcceptKey(wsKey);
+
+    const peer = await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (err, value) => {
+        if (settled) return;
+        settled = true;
+        if (err) reject(err);
+        else resolve(value);
+      };
+
+      const req = http.request({
+        hostname,
+        port,
+        path,
+        method: 'GET',
+        family: 4,
+        timeout: timeoutMs,
+        headers: {
+          Host: `${hostname}:${port}`,
+          Upgrade: 'websocket',
+          Connection: 'Upgrade',
+          'Sec-WebSocket-Key': wsKey,
+          'Sec-WebSocket-Version': '13',
+        },
+      });
+
+      req.once('upgrade', (res, socket, head) => {
+        if (res.statusCode !== 101) {
+          socket.destroy();
+          done(new Error(`WebSocket upgrade failed with status ${res.statusCode}`));
+          return;
+        }
+        const upgradeHeader = String(res.headers.upgrade || '').toLowerCase();
+        const acceptHeader = String(res.headers['sec-websocket-accept'] || '');
+        if (upgradeHeader !== 'websocket' || acceptHeader !== expectedAccept) {
+          socket.destroy();
+          done(new Error('Invalid Sec-WebSocket-Accept header in server upgrade response'));
+          return;
+        }
+
+        socket.setNoDelay(true);
+        const created = this._createPeer(socket, {
+          isClient: true,
+          remoteAddress: socket.remoteAddress || hostname,
+          remotePort: socket.remotePort || port,
+          endpoint,
+        });
+        created.listenPort = port;
+
+        if (waitForHandshake) {
+          const timer = setTimeout(() => {
+            if (created.handshakeWaiter) {
+              created.handshakeWaiter = null;
+              this._closePeer(created, 1002, 'Handshake timeout');
+              done(new Error('Handshake timeout'));
+            }
+          }, timeoutMs);
+          timer.unref();
+
+          created.handshakeWaiter = {
+            resolve: (summary) => {
+              clearTimeout(timer);
+              done(null, summary);
+            },
+            reject: (err) => {
+              clearTimeout(timer);
+              done(err);
+            },
+          };
+        }
+
+        this.sendToPeer(created, 'HELLO', this._getHandshakePayload());
+
+        if (head && head.length > 0) {
+          this._onSocketData(created, head);
+        }
+
+        if (!waitForHandshake) {
+          done(null, created);
+        }
+      });
+
+      req.once('response', (res) => {
+        res.resume();
+        done(new Error(`Peer rejected WebSocket upgrade with HTTP ${res.statusCode}`));
+      });
+
+      req.once('timeout', () => {
+        req.destroy(new Error('Peer connection timeout'));
+      });
+
+      req.once('error', (err) => {
+        done(err);
+      });
+
+      req.end();
+    });
+
+    return waitForHandshake ? peer : this._peerSummary(peer);
+  }
+
+  _resolveHandshakeWaiter(peer, err = null) {
+    if (!peer.handshakeWaiter) return;
+    const waiter = peer.handshakeWaiter;
+    peer.handshakeWaiter = null;
+    if (err) {
+      waiter.reject(err);
+    } else {
+      waiter.resolve(this._peerSummary(peer));
+    }
+  }
+
+  _failWaitersForPeer(peerId, reason = 'Peer disconnected') {
+    for (const [reqId, waiter] of this.pendingChunkWaiters.entries()) {
+      if (waiter.peerId === peerId) {
+        this.pendingChunkWaiters.delete(reqId);
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error(reason));
+      }
+    }
+    for (const [reqId, waiter] of this.pendingManifestWaiters.entries()) {
+      if (waiter.peerId === peerId) {
+        this.pendingManifestWaiters.delete(reqId);
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error(reason));
+      }
+    }
+  }
+
+  _sendRawFrame(peer, payload, opcode = OPCODES.TEXT) {
+    if (!peer || peer.closed || peer.socket.destroyed) return false;
+    try {
+      const frame = encodeFrame(payload, { opcode, fin: true, masked: peer.isClient });
+      this.stats.bytesSent += frame.length;
+      peer.socket.write(frame);
+      return true;
+    } catch (_err) {
+      this._cleanupPeer(peer, 1006, 'Write failed');
+      return false;
+    }
+  }
+
+  _pruneRateLimits(now = Date.now(), excludeDisconnectedKey = null) {
+    const cutoff = now - this.rateLimitConfig.windowMs;
+    const activeKeys = new Set();
+    for (const activePeer of this.peers.values()) {
+      if (!activePeer.closed) activeKeys.add(activePeer.rateLimitKey);
+    }
+
+    for (const [key, entry] of this.rateLimits.entries()) {
+      while (entry.events.length > 0 && entry.events[0].ts <= cutoff) {
+        entry.events.shift();
+      }
+      if (entry.events.length === 0 && (!activeKeys.has(key) || key === excludeDisconnectedKey)) {
+        this.rateLimits.delete(key);
+      }
+    }
+  }
+
+  _closePeer(peer, code = 1000, reason = '', immediate = false) {
+    if (!peer || peer.closed) return;
+    if (!peer.closing && peer.socket && !peer.socket.destroyed) {
+      peer.closing = true;
+      try {
+        const frame = encodeCloseFrame(code, reason, peer.isClient);
+        peer.socket.write(frame);
+        peer.socket.end();
+        if (immediate) {
+          if (!peer.socket.destroyed) peer.socket.destroy();
+        } else {
+          const t = setTimeout(() => {
+            if (!peer.socket.destroyed) peer.socket.destroy();
+          }, 250);
+          t.unref();
+        }
+      } catch (_err) {
+        if (!peer.socket.destroyed) peer.socket.destroy();
+      }
+    }
+    this._cleanupPeer(peer, code, reason, { destroySocket: immediate });
+  }
+
+  _cleanupPeer(peer, code = 1000, reason = '', { destroySocket = true } = {}) {
+    if (peer.closed) return;
+    peer.closed = true;
+    if (peer.pingTimer) {
+      clearInterval(peer.pingTimer);
+      this.activeTimers.delete(peer.pingTimer);
+      peer.pingTimer = null;
+    }
+    peer.pendingPings.clear();
+    this.peers.delete(peer.id);
+    this._failWaitersForPeer(peer.id, reason || 'Peer disconnected');
+    this._pruneRateLimits(Date.now(), peer.rateLimitKey);
+    if (peer.handshakeWaiter) {
+      this._resolveHandshakeWaiter(peer, new Error(`Connection closed during handshake (${code}: ${reason})`));
+    }
+    if (destroySocket && peer.socket && !peer.socket.destroyed) {
+      peer.socket.destroy();
+    }
+    this.emit('peer:disconnected', {
+      peerId: peer.id,
+      nodeId: peer.nodeId,
+      closeCode: code,
+      reason,
+    });
+  }
+
+  _onSocketData(peer, chunk) {
+    if (peer.closed || !chunk || chunk.length === 0) return;
+
+    this.stats.bytesReceived += chunk.length;
+
+    if (peer.buffer.length + chunk.length > this.maxPayloadBytes * 2) {
+      this._closePeer(peer, 1009, 'Buffered data exceeds maxPayloadBytes');
+      return;
+    }
+
+    peer.buffer = peer.buffer.length === 0 ? Buffer.from(chunk) : Buffer.concat([peer.buffer, chunk]);
+
+    const { frames, remaining, error } = decodeFrames(peer.buffer, {
+      maxPayloadBytes: this.maxPayloadBytes,
+      expectMasked: peer.isClient ? false : true,
+    });
+
+    peer.buffer = remaining;
+
+    for (const frame of frames) {
+      if (peer.closed || peer.closing) break;
+      this._handleFrame(peer, frame);
+    }
+
+    if (error && !peer.closed && !peer.closing) {
+      this.stats.invalidMessages += 1;
+      this._closePeer(peer, error.code, error.reason);
+    }
+  }
+
+  _handleFrame(peer, frame) {
+    switch (frame.opcode) {
+      case OPCODES.PING:
+        if (this.simulatedLatencyMs > 0) {
+          const copy = Buffer.from(frame.payload);
+          this._trackTimeout(() => {
+            if (!peer.closed && !peer.closing) {
+              this._sendRawFrame(peer, copy, OPCODES.PONG);
+            }
+          }, this.simulatedLatencyMs);
+        } else {
+          this._sendRawFrame(peer, frame.payload, OPCODES.PONG);
+        }
+        return;
+
+      case OPCODES.PONG: {
+        const tokenHex = frame.payload.toString('hex');
+        const sentAt = peer.pendingPings.get(tokenHex);
+        if (sentAt !== undefined) {
+          peer.pendingPings.delete(tokenHex);
+          const sample = Number(process.hrtime.bigint() - sentAt) / 1e6;
+          peer.lastRttMs = sample;
+          peer.minRttMs = peer.minRttMs === null ? sample : Math.min(peer.minRttMs, sample);
+          peer.rttMs = peer.pingCount === 0 ? sample : 0.7 * peer.rttMs + 0.3 * sample;
+          peer.pingCount += 1;
+          peer.lastPongAt = Date.now();
+          if (peer.nodeId && this.knownPeers.has(peer.nodeId)) {
+            const kp = this.knownPeers.get(peer.nodeId);
+            kp.rttMs = Number(peer.rttMs.toFixed(3));
+            kp.lastSeen = peer.lastPongAt;
+          }
+          this.emit('peer:latency', {
+            peerId: peer.id,
+            nodeId: peer.nodeId,
+            rttMs: Number(peer.rttMs.toFixed(3)),
+            sampleMs: Number(sample.toFixed(3)),
+          });
+        }
+        this.emit('peer:pong', { peerId: peer.id, nodeId: peer.nodeId });
+        return;
+      }
+
+      case OPCODES.CLOSE: {
+        let code = 1000;
+        let reason = '';
+        if (frame.payload.length >= 2) {
+          code = frame.payload.readUInt16BE(0);
+          reason = frame.payload.subarray(2).toString('utf8');
+        }
+        this._closePeer(peer, code, reason, true);
+        return;
+      }
+
+      case OPCODES.TEXT:
+      case OPCODES.BINARY:
+        if (peer.fragmentOpcode !== null) {
+          this.stats.invalidMessages += 1;
+          this._closePeer(peer, 1002, 'Unexpected new data frame during fragmentation');
+          return;
+        }
+        if (frame.fin) {
+          this._handleDataMessage(peer, frame.opcode, frame.payload);
+        } else {
+          peer.fragmentOpcode = frame.opcode;
+          peer.fragmentBuffers = [frame.payload];
+          peer.fragmentBytes = frame.payload.length;
+        }
+        return;
+
+      case OPCODES.CONTINUATION:
+        if (peer.fragmentOpcode === null) {
+          this.stats.invalidMessages += 1;
+          this._closePeer(peer, 1002, 'Unexpected continuation frame');
+          return;
+        }
+        peer.fragmentBytes += frame.payload.length;
+        if (peer.fragmentBytes > this.maxPayloadBytes) {
+          this.stats.invalidMessages += 1;
+          this._closePeer(peer, 1009, 'Fragmented message exceeds maxPayloadBytes');
+          return;
+        }
+        peer.fragmentBuffers.push(frame.payload);
+        if (frame.fin) {
+          const fullPayload = Buffer.concat(peer.fragmentBuffers);
+          const opcode = peer.fragmentOpcode;
+          peer.fragmentOpcode = null;
+          peer.fragmentBuffers = [];
+          peer.fragmentBytes = 0;
+          this._handleDataMessage(peer, opcode, fullPayload);
+        }
+        return;
+
+      default:
+        this.stats.invalidMessages += 1;
+        this._closePeer(peer, 1002, `Unsupported opcode ${frame.opcode}`);
+    }
+  }
+
+  _checkRateLimit(peer, byteLength) {
+    const now = Date.now();
+    const { maxMessages, maxBytes, windowMs, maxViolations } = this.rateLimitConfig;
+    if (this.rateLimits.size > 1000) {
+      this._pruneRateLimits(now);
+    }
+
+    let entry = this.rateLimits.get(peer.rateLimitKey);
+    if (!entry) {
+      entry = { events: [], violations: peer.violations };
+      this.rateLimits.set(peer.rateLimitKey, entry);
+    }
+
+    const cutoff = now - windowMs;
+    while (entry.events.length > 0 && entry.events[0].ts <= cutoff) {
+      entry.events.shift();
+    }
+
+    let windowBytes = 0;
+    for (const ev of entry.events) {
+      windowBytes += ev.bytes;
+    }
+
+    if (entry.events.length + 1 > maxMessages || windowBytes + byteLength > maxBytes) {
+      peer.violations += 1;
+      entry.violations = peer.violations;
+      this.stats.rateLimitedCount += 1;
+
+      const reason = entry.events.length + 1 > maxMessages ? 'MAX_MESSAGES_EXCEEDED' : 'MAX_BYTES_EXCEEDED';
+      this.sendToPeer(peer, 'RATE_LIMIT', {
+        reason,
+        maxMessages,
+        maxBytes,
+        windowMs,
+        violations: peer.violations,
+        maxViolations,
+      });
+
+      this.emit('peer:rate_limited', {
+        peerId: peer.id,
+        nodeId: peer.nodeId,
+        reason,
+        violations: peer.violations,
+        maxViolations,
+      });
+
+      if (peer.violations >= maxViolations) {
+        this._closePeer(peer, 1008, 'Rate limit exceeded');
+      }
+      return false;
+    }
+
+    entry.events.push({ ts: now, bytes: byteLength });
+    return true;
+  }
+
+  _recordSecurityBlock(peer, reason, detail = 'Message blocked by security policy', extra = {}) {
+    this.stats.securityBlockedCount += 1;
+    this.stats.invalidMessages += 1;
+    peer.violations += 1;
+    this.emit('peer:security_blocked', {
+      peerId: peer.id,
+      nodeId: peer.nodeId,
+      reason,
+      violations: peer.violations,
+    });
+    const errPayload = {
+      errorType: 'SECURITY_BLOCKED',
+      reason,
+      message: detail,
+    };
+    if (extra.requestId && typeof extra.requestId === 'string') {
+      errPayload.requestId = extra.requestId;
+    }
+    this.sendToPeer(peer, 'ERROR', errPayload);
+    if (peer.violations >= this.rateLimitConfig.maxViolations) {
+      this._closePeer(peer, 1008, 'Security policy violations exceeded');
+    }
+  }
+
+  _handleDataMessage(peer, opcode, payloadBuf) {
+    if (opcode !== OPCODES.TEXT) {
+      this.stats.invalidMessages += 1;
+      this.sendToPeer(peer, 'ERROR', {
+        errorType: 'INVALID_OPCODE',
+        reason: 'INVALID_OPCODE',
+        message: 'Only JSON text frames are accepted',
+      });
+      return;
+    }
+
+    if (!this._checkRateLimit(peer, payloadBuf.length)) {
+      return;
+    }
+
+    let msg;
+    try {
+      msg = JSON.parse(payloadBuf.toString('utf8'));
+    } catch (_err) {
+      this.stats.invalidMessages += 1;
+      this.sendToPeer(peer, 'ERROR', {
+        errorType: 'INVALID_JSON',
+        reason: 'INVALID_JSON',
+        message: 'Malformed JSON payload',
+      });
+      return;
+    }
+
+    const secCheck = validateIncomingMessageSecurity(msg);
+    if (!secCheck.valid) {
+      const reqId = msg && msg.payload && typeof msg.payload.requestId === 'string'
+        ? msg.payload.requestId
+        : null;
+      this._recordSecurityBlock(peer, secCheck.reason, secCheck.detail, { requestId: reqId });
+      return;
+    }
+
+    this.stats.messagesReceived += 1;
+
+    if (msg.id && typeof msg.id === 'string') {
+      if (this._markSeen(msg.id)) {
+        return;
+      }
+    }
+
+    const { type, payload = {}, id = null } = msg;
+
+    if (type === 'HELLO') {
+      this._handleHello(peer, payload);
+      return;
+    }
+    if (type === 'HELLO_ACK') {
+      this._handleHelloAck(peer, payload);
+      return;
+    }
+    if (type === 'ERROR') {
+      const reqId = payload && typeof payload.requestId === 'string' ? payload.requestId : null;
+      if (reqId) {
+        const cw = this.pendingChunkWaiters.get(reqId);
+        if (cw) {
+          this.pendingChunkWaiters.delete(reqId);
+          clearTimeout(cw.timer);
+          cw.reject(new Error(payload.reason || payload.message || 'Peer error'));
+        }
+        const mw = this.pendingManifestWaiters.get(reqId);
+        if (mw) {
+          this.pendingManifestWaiters.delete(reqId);
+          clearTimeout(mw.timer);
+          mw.reject(new Error(payload.reason || payload.message || 'Peer error'));
+        }
+      }
+      this.emit('peer:error', {
+        peerId: peer.id,
+        nodeId: peer.nodeId,
+        payload: {
+          errorType: payload.errorType || 'ERROR',
+          reason: payload.reason || null,
+          message: typeof payload.message === 'string' ? payload.message : 'Peer error',
+          requestId: reqId,
+        },
+      });
+      if (peer.handshakeWaiter) {
+        this._resolveHandshakeWaiter(peer, new Error(payload.message || payload.reason || 'Handshake rejected by peer'));
+      }
+      return;
+    }
+    if (type === 'RATE_LIMIT') {
+      this.emit('peer:rate_limit_notice', { peerId: peer.id, nodeId: peer.nodeId, payload });
+      return;
+    }
+
+    if (!peer.handshaked) {
+      this.stats.invalidMessages += 1;
+      this.sendToPeer(peer, 'ERROR', {
+        errorType: 'HANDSHAKE_REQUIRED',
+        reason: 'HANDSHAKE_REQUIRED',
+        message: 'Complete HELLO handshake before sending protocol messages',
+      });
+      return;
+    }
+
+    try {
+      this._dispatchProtocolMessage(peer, type, payload, id);
+    } catch (_err) {
+      this.stats.invalidMessages += 1;
+      this.emit('peer:error', { peerId: peer.id, nodeId: peer.nodeId, type, error: 'Message processing error' });
+      this.sendToPeer(peer, 'ERROR', {
+        errorType: 'MESSAGE_ERROR',
+        reason: 'MESSAGE_ERROR',
+        message: 'Invalid protocol message payload',
+        messageType: type,
+      });
+    }
+  }
+
+  _validateHandshakePayload(peer, payload) {
+    if (!payload || typeof payload !== 'object') {
+      return { valid: false, reason: 'INVALID_HELLO', message: 'HELLO payload must be an object' };
+    }
+    if (payload.protocol !== PROTOCOL_VERSION) {
+      return {
+        valid: false,
+        reason: 'PROTOCOL_MISMATCH',
+        message: `Protocol mismatch: expected ${PROTOCOL_VERSION}`,
+      };
+    }
+    if (payload.networkId !== this.networkId) {
+      return {
+        valid: false,
+        reason: 'NETWORK_MISMATCH',
+        message: 'Network mismatch',
+      };
+    }
+    const localGenesis = this._getGenesisHash();
+    if (payload.genesisHash !== localGenesis) {
+      return {
+        valid: false,
+        reason: 'GENESIS_MISMATCH',
+        message: 'Genesis block hash mismatch',
+      };
+    }
+    if (!Number.isInteger(payload.difficulty) || payload.difficulty !== this.blockchain.difficulty) {
+      return {
+        valid: false,
+        reason: 'DIFFICULTY_MISMATCH',
+        message: 'Difficulty mismatch',
+      };
+    }
+    if (typeof payload.nodeId !== 'string' || payload.nodeId.trim().length === 0) {
+      return { valid: false, reason: 'INVALID_NODE_ID', message: 'Missing or invalid nodeId' };
+    }
+    if (!validatePublicKey(payload.publicKey)) {
+      return { valid: false, reason: 'INVALID_PUBLIC_KEY', message: 'Invalid secp256k1 publicKey' };
+    }
+    if (payload.nodeId !== deriveNodeId(payload.publicKey)) {
+      this.stats.securityBlockedCount += 1;
+      return { valid: false, reason: 'INVALID_NODE_ID', message: 'nodeId does not match deriveNodeId(publicKey)' };
+    }
+    if (payload.nodeId === this.nodeId) {
+      return { valid: false, reason: 'SELF_CONNECTION', message: 'Cannot connect to self' };
+    }
+    if (typeof payload.challenge !== 'string' || payload.challenge.length < 16) {
+      return { valid: false, reason: 'INVALID_CHALLENGE', message: 'Missing or weak handshake challenge' };
+    }
+    if (typeof payload.signature !== 'string' || payload.signature.length === 0) {
+      return { valid: false, reason: 'INVALID_SIGNATURE', message: 'Missing handshake signature' };
+    }
+
+    const signedObj = {
+      protocol: payload.protocol,
+      nodeId: payload.nodeId,
+      networkId: payload.networkId,
+      genesisHash: payload.genesisHash,
+      difficulty: payload.difficulty,
+      challenge: payload.challenge,
+    };
+    if (!verifySignature(payload.publicKey, signedObj, payload.signature)) {
+      return { valid: false, reason: 'INVALID_SIGNATURE', message: 'Invalid handshake ECDSA signature' };
+    }
+
+    if (this.knownNodeKeys.has(payload.nodeId) && this.knownNodeKeys.get(payload.nodeId) !== payload.publicKey) {
+      this.stats.securityBlockedCount += 1;
+      return { valid: false, reason: 'NODE_KEY_MISMATCH', message: 'nodeId pinned to a different publicKey' };
+    }
+
+    return { valid: true };
+  }
+
+  _resolveDuplicatePeer(incomingPeer, remoteNodeId) {
+    let existing = null;
+    for (const other of this.peers.values()) {
+      if (other.id !== incomingPeer.id && !other.closed && !other.closing && other.nodeId === remoteNodeId) {
+        existing = other;
+        break;
+      }
+    }
+    if (!existing) {
+      return { keepIncoming: true };
+    }
+
+    // Deterministic tie-breaker: node with lexicographically smaller nodeId owns the outbound leg
+    const preferredIncomingClient = this.nodeId < remoteNodeId;
+    const incomingMatches = incomingPeer.isClient === preferredIncomingClient;
+    const existingMatches = existing.isClient === preferredIncomingClient;
+
+    if (incomingMatches && !existingMatches) {
+      this.sendToPeer(existing, 'ERROR', {
+        errorType: 'DUPLICATE_PEER',
+        reason: 'DUPLICATE_PEER',
+        message: 'Duplicate connection replaced by canonical leg',
+      });
+      this._closePeer(existing, 1000, 'DUPLICATE_PEER');
+      return { keepIncoming: true };
+    }
+
+    return { keepIncoming: false };
+  }
+
+  _applyHandshakeMetadata(peer, payload) {
+    const oldKey = peer.rateLimitKey;
+    peer.nodeId = payload.nodeId;
+    peer.publicKey = payload.publicKey;
+    peer.region = sanitizeRegion(payload.region);
+    peer.protocol = payload.protocol;
+    peer.networkId = payload.networkId;
+    peer.genesisHash = payload.genesisHash;
+    peer.difficulty = payload.difficulty;
+    peer.remoteChainHeight = Number.isInteger(payload.chainHeight) ? payload.chainHeight : 0;
+    this._recordKnownNodeKey(peer.nodeId, peer.publicKey);
+
+    if (typeof payload.endpoint === 'string' && payload.endpoint.trim()) {
+      if (isAuthorizedPeerEndpoint(payload.endpoint, { localMode: this.localMode })) {
+        peer.endpoint = payload.endpoint.trim();
+        const epUrl = new URL(peer.endpoint);
+        peer.listenPort = Number(epUrl.port);
+      } else {
+        this.stats.rejectedPeerAddresses += 1;
+      }
+    }
+
+    this._upsertKnownPeer({
+      nodeId: peer.nodeId,
+      publicKey: peer.publicKey,
+      chainHeight: peer.remoteChainHeight,
+      region: peer.region,
+      rttMs: peer.rttMs,
+      lastSeen: Date.now(),
+      endpoint: peer.endpoint,
+    });
+
+    const newKey = `${peer.remoteAddress}:${peer.remotePort}:${peer.nodeId}`;
+    if (oldKey !== newKey) {
+      const existing = this.rateLimits.get(oldKey);
+      if (existing && !this.rateLimits.has(newKey)) {
+        this.rateLimits.set(newKey, existing);
+        this.rateLimits.delete(oldKey);
+      }
+      peer.rateLimitKey = newKey;
+    }
+  }
+
+  _handleHello(peer, payload) {
+    const check = this._validateHandshakePayload(peer, payload);
+    if (!check.valid) {
+      this.stats.invalidMessages += 1;
+      this.sendToPeer(peer, 'ERROR', {
+        errorType: check.reason,
+        reason: check.reason,
+        message: check.message,
+      });
+      this.emit('peer:rejected', { peerId: peer.id, reason: check.reason, message: check.message });
+      this._resolveHandshakeWaiter(peer, new Error(check.message));
+      this._closePeer(peer, 1008, check.reason);
+      return;
+    }
+
+    const dup = this._resolveDuplicatePeer(peer, payload.nodeId);
+    if (!dup.keepIncoming) {
+      this.sendToPeer(peer, 'ERROR', {
+        errorType: 'DUPLICATE_PEER',
+        reason: 'DUPLICATE_PEER',
+        message: 'Already connected to node',
+      });
+      this._resolveHandshakeWaiter(peer, new Error('DUPLICATE_PEER'));
+      this._closePeer(peer, 1000, 'DUPLICATE_PEER');
+      return;
+    }
+
+    const wasHandshaked = peer.handshaked;
+    this._applyHandshakeMetadata(peer, payload);
+    peer.receivedHello = true;
+    peer.handshaked = true;
+
+    this.sendToPeer(peer, 'HELLO_ACK', this._getHandshakePayload());
+
+    if (!wasHandshaked) {
+      this._startPeerPingTimer(peer);
+      this.emit('peer:handshake', this._peerSummary(peer));
+    }
+
+    if (peer.remoteChainHeight > this._getChainHeight()) {
+      this.requestChain(peer.id);
+    }
+  }
+
+  _handleHelloAck(peer, payload) {
+    const check = this._validateHandshakePayload(peer, payload);
+    if (!check.valid) {
+      this.stats.invalidMessages += 1;
+      this.sendToPeer(peer, 'ERROR', {
+        errorType: check.reason,
+        reason: check.reason,
+        message: check.message,
+      });
+      this.emit('peer:rejected', { peerId: peer.id, reason: check.reason, message: check.message });
+      this._resolveHandshakeWaiter(peer, new Error(check.message));
+      this._closePeer(peer, 1008, check.reason);
+      return;
+    }
+
+    const dup = this._resolveDuplicatePeer(peer, payload.nodeId);
+    if (!dup.keepIncoming) {
+      this.sendToPeer(peer, 'ERROR', {
+        errorType: 'DUPLICATE_PEER',
+        reason: 'DUPLICATE_PEER',
+        message: 'Already connected to node',
+      });
+      this._resolveHandshakeWaiter(peer, new Error('DUPLICATE_PEER'));
+      this._closePeer(peer, 1000, 'DUPLICATE_PEER');
+      return;
+    }
+
+    const wasHandshaked = peer.handshaked;
+    this._applyHandshakeMetadata(peer, payload);
+    peer.handshaked = true;
+
+    if (!wasHandshaked) {
+      this._startPeerPingTimer(peer);
+      this.emit('peer:handshake', this._peerSummary(peer));
+    }
+
+    this._sendPeerExchange(peer);
+    this._resolveHandshakeWaiter(peer, null);
+
+    if (peer.remoteChainHeight > this._getChainHeight()) {
+      this.requestChain(peer.id);
+    }
+  }
+
+  _normalizeHops(hops) {
+    if (!Array.isArray(hops)) return [];
+    return hops.filter((h) => typeof h === 'string' && h.length > 0).slice(0, 16);
+  }
+
+  _normalizeTtl(ttl) {
+    if (Number.isInteger(ttl) && ttl >= 0) {
+      return Math.min(ttl, this.maxRelayTtl);
+    }
+    return this.maxRelayTtl;
+  }
+
+  _forwardToOtherPeers(type, payload, excludePeerId, hopsSet) {
+    let forwarded = 0;
+    for (const other of this.peers.values()) {
+      if (other.closed || !other.handshaked || other.id === excludePeerId) continue;
+      if (other.nodeId && hopsSet.has(other.nodeId)) continue;
+      if (this.sendToPeer(other, type, payload)) {
+        forwarded += 1;
+      }
+    }
+    return forwarded;
+  }
+
+  _dispatchProtocolMessage(peer, type, payload, msgId) {
+    switch (type) {
+      case 'PEER_EXCHANGE': {
+        if (!Array.isArray(payload.peers)) return;
+        const hops = this._normalizeHops(payload.hops);
+        if (hops.includes(this.nodeId)) return;
+        const ttl = this._normalizeTtl(payload.ttl);
+
+        const slice = payload.peers.slice(0, 100);
+        const now = Date.now();
+        const selfAdvertised = Boolean(this._getLocalAdvertisableEndpoint());
+        for (const entry of slice) {
+          const accepted = this._upsertKnownPeer(entry);
+          const shouldInitiate = !selfAdvertised || this.nodeId < entry.nodeId;
+          if (
+            accepted &&
+            shouldInitiate &&
+            this.autoConnectDiscovered &&
+            typeof entry.endpoint === 'string' &&
+            isAuthorizedPeerEndpoint(entry.endpoint, { localMode: this.localMode }) &&
+            this.getPeers().length < this.maxPeers &&
+            !this._isConnectedToNodeId(entry.nodeId) &&
+            !this._isConnectedToEndpoint(entry.endpoint)
+          ) {
+            const backoffUntil = this.dialBackoff.get(entry.endpoint) || 0;
+            if (now >= backoffUntil) {
+              this.connectToPeer(entry.endpoint).catch((err) => {
+                if (err && err.message === 'DUPLICATE_PEER') return;
+                this.dialBackoff.set(entry.endpoint, Date.now() + DIAL_BACKOFF_MS);
+                if (this.dialBackoff.size > 500) {
+                  const oldest = this.dialBackoff.keys().next().value;
+                  if (oldest !== undefined) this.dialBackoff.delete(oldest);
+                }
+              });
+            }
+          }
+        }
+
+        if (ttl > 0) {
+          const nextHops = [...hops, this.nodeId];
+          const hopsSet = new Set(nextHops);
+          this._forwardToOtherPeers(
+            'PEER_EXCHANGE',
+            this._buildPeerExchangePayload(ttl - 1, nextHops),
+            peer.id,
+            hopsSet
+          );
+        }
+        return;
+      }
+
+      case 'GET_CHAIN': {
+        const chainJson = this.blockchain.chain.map((b) => (typeof b.toJSON === 'function' ? b.toJSON() : b));
+        this._sendResponseWithLatency(peer, 'CHAIN', { chain: chainJson });
+        return;
+      }
+
+      case 'CHAIN': {
+        const chainData = Array.isArray(payload) ? payload : payload && payload.chain;
+        if (!Array.isArray(chainData)) {
+          throw new Error('CHAIN payload must include a chain array');
+        }
+        const res = this.blockchain.replaceChain(chainData);
+        if (chainData.length > 0) {
+          peer.remoteChainHeight = Math.max(peer.remoteChainHeight, chainData.length - 1);
+        }
+        if (res && res.replaced) {
+          this.emit('chain:replaced', {
+            peerId: peer.id,
+            nodeId: peer.nodeId,
+            length: res.length,
+            chainHeight: this._getChainHeight(),
+          });
+          const latest = this.blockchain.getLatestBlock();
+          if (latest) {
+            const latestJson = typeof latest.toJSON === 'function' ? latest.toJSON() : latest;
+            this.broadcast(
+              'NEW_BLOCK',
+              { block: latestJson, ttl: this.maxRelayTtl, hops: [this.nodeId] },
+              peer.id
+            );
+          }
+        }
+        return;
+      }
+
+      case 'GET_BLOCK': {
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+        const hops = this._normalizeHops(payload.hops);
+        if (hops.includes(this.nodeId)) return;
+        const ttl = this._normalizeTtl(payload.ttl);
+
+        let found = null;
+        if (Number.isInteger(payload.index) && payload.index >= 0 && payload.index < this.blockchain.chain.length) {
+          found = this.blockchain.chain[payload.index];
+        } else if (typeof payload.hash === 'string') {
+          found = this.blockchain.chain.find((b) => b.hash === payload.hash) || null;
+        }
+
+        if (found) {
+          const out = {
+            block: typeof found.toJSON === 'function' ? found.toJSON() : found,
+            originNodeId: this.nodeId,
+          };
+          if (requestId) out.requestId = requestId;
+          this._sendResponseWithLatency(peer, 'BLOCK', out);
+          return;
+        }
+
+        if (ttl > 0 && requestId) {
+          const nextHops = [...hops, this.nodeId];
+          const forwarded = this._forwardToOtherPeers(
+            'GET_BLOCK',
+            { index: payload.index, hash: payload.hash, requestId, ttl: ttl - 1, hops: nextHops },
+            peer.id,
+            new Set(nextHops)
+          );
+          if (forwarded > 0) {
+            this._recordRelay(requestId, {
+              fromPeerId: peer.id,
+              type: 'BLOCK',
+              expectedHash: typeof payload.hash === 'string' ? payload.hash : null,
+            });
+          }
+        }
+        return;
+      }
+
+      case 'BLOCK': {
+        const blockData = payload && payload.block;
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+        if (requestId) {
+          const relay = this._takeRelay(requestId);
+          if (relay && relay.type === 'BLOCK') {
+            if (!relay.expectedHash || (blockData && blockData.hash === relay.expectedHash)) {
+              const target = this.peers.get(relay.fromPeerId);
+              if (target && !target.closed) {
+                this.sendToPeer(target, 'BLOCK', {
+                  block: blockData,
+                  requestId,
+                  originNodeId: payload.originNodeId || peer.nodeId,
+                });
+                this.stats.relayedMessages += 1;
+              }
+            }
+          }
+        }
+        if (blockData && typeof blockData === 'object') {
+          this.emit('block:fetched', {
+            peerId: peer.id,
+            originNodeId: payload.originNodeId || peer.nodeId,
+            requestId,
+            block: blockData,
+          });
+          if (blockData.index === this._getChainHeight() + 1) {
+            this.blockchain.addBlock(blockData);
+          }
+        }
+        return;
+      }
+
+      case 'NEW_TX': {
+        const txData = payload && payload.tx ? payload.tx : payload;
+        if (!txData || typeof txData !== 'object') {
+          throw new Error('NEW_TX payload must be a transaction object');
+        }
+        const hops = this._normalizeHops(payload.hops);
+        if (hops.includes(this.nodeId)) return;
+        const ttl = this._normalizeTtl(payload.ttl);
+
+        let addedTx = null;
+        try {
+          addedTx = this.blockchain.addTransaction(txData);
+        } catch (err) {
+          this.emit('tx:rejected', { peerId: peer.id, reason: err.message });
+          return;
+        }
+        if (addedTx && addedTx.added !== false) {
+          const txJson = typeof addedTx.toJSON === 'function' ? addedTx.toJSON() : txData;
+          this.emit('tx:received', { peerId: peer.id, tx: txJson });
+          if (ttl > 0) {
+            const nextHops = [...hops, this.nodeId];
+            this._forwardToOtherPeers(
+              'NEW_TX',
+              { tx: txJson, ttl: ttl - 1, hops: nextHops },
+              peer.id,
+              new Set(nextHops)
+            );
+          }
+        }
+        return;
+      }
+
+      case 'NEW_BLOCK': {
+        const blockData = payload && payload.block ? payload.block : payload;
+        if (!blockData || typeof blockData !== 'object') {
+          throw new Error('NEW_BLOCK payload must be a block object');
+        }
+        const hops = this._normalizeHops(payload.hops);
+        if (hops.includes(this.nodeId)) return;
+        const ttl = this._normalizeTtl(payload.ttl);
+
+        const localHeight = this._getChainHeight();
+        const res = this.blockchain.addBlock(blockData);
+        if (res && res.added) {
+          peer.remoteChainHeight = Math.max(peer.remoteChainHeight, blockData.index ?? localHeight + 1);
+          const blockJson = res.block && typeof res.block.toJSON === 'function' ? res.block.toJSON() : blockData;
+          this.emit('block:received', { peerId: peer.id, block: blockJson });
+          if (ttl > 0) {
+            const nextHops = [...hops, this.nodeId];
+            this._forwardToOtherPeers(
+              'NEW_BLOCK',
+              { block: blockJson, ttl: ttl - 1, hops: nextHops },
+              peer.id,
+              new Set(nextHops)
+            );
+          }
+        } else {
+          this.emit('block:rejected', {
+            peerId: peer.id,
+            index: blockData.index,
+            reason: res ? res.reason : 'Rejected',
+          });
+          if (Number.isInteger(blockData.index) && blockData.index > localHeight + 1) {
+            this.requestChain(peer.id);
+          }
+        }
+        return;
+      }
+
+      case 'NEW_MANIFEST':
+      case 'MANIFEST': {
+        if (!payload || typeof payload !== 'object' || !payload.manifest) {
+          return;
+        }
+        const contentHash = assertSafeHash(payload.contentHash, 'contentHash');
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+        const hops = this._normalizeHops(payload.hops);
+        if (type === 'NEW_MANIFEST' && hops.includes(this.nodeId)) return;
+        const ttl = this._normalizeTtl(payload.ttl);
+
+        const existed = this.storage.hasManifest(contentHash);
+        const saved = this.storage.saveManifest(payload.manifest, contentHash);
+        const isNew = !existed;
+
+        this.emit('manifest:received', {
+          peerId: peer.id,
+          originNodeId: payload.originNodeId || peer.nodeId,
+          requestId,
+          contentHash: saved.contentHash,
+          manifest: saved.manifest,
+          isNew,
+        });
+
+        if (requestId) {
+          const waiter = this.pendingManifestWaiters.get(requestId);
+          if (waiter && waiter.expectedHash === saved.contentHash) {
+            this.pendingManifestWaiters.delete(requestId);
+            clearTimeout(waiter.timer);
+            waiter.resolve({
+              contentHash: saved.contentHash,
+              manifest: saved.manifest,
+              fromPeerId: peer.id,
+              fromNodeId: peer.nodeId,
+              originNodeId: payload.originNodeId || peer.nodeId,
+            });
+            return;
+          }
+          const relay = this._takeRelay(requestId);
+          if (relay && relay.type === 'MANIFEST' && relay.expectedHash === saved.contentHash) {
+            const target = this.peers.get(relay.fromPeerId);
+            if (target && !target.closed) {
+              this.sendToPeer(target, 'MANIFEST', {
+                contentHash: saved.contentHash,
+                manifest: saved.manifest,
+                requestId,
+                originNodeId: payload.originNodeId || peer.nodeId,
+              });
+              this.stats.relayedMessages += 1;
+            }
+            return;
+          }
+        }
+
+        if (type === 'NEW_MANIFEST' && isNew && ttl > 0) {
+          const nextHops = [...hops, this.nodeId];
+          this._forwardToOtherPeers(
+            'NEW_MANIFEST',
+            { contentHash: saved.contentHash, manifest: saved.manifest, ttl: ttl - 1, hops: nextHops },
+            peer.id,
+            new Set(nextHops)
+          );
+        }
+
+        if (type === 'NEW_MANIFEST' && !requestId) {
+          const missing = this.storage.getMissingChunks(saved.contentHash);
+          for (const hash of missing) {
+            this.sendToPeer(peer, 'GET_CHUNK', {
+              hash,
+              requestId: crypto.randomBytes(16).toString('hex'),
+              ttl: this.maxRelayTtl,
+              hops: [this.nodeId],
+            });
+          }
+        }
+        return;
+      }
+
+      case 'GET_MANIFEST': {
+        const contentHash = assertSafeHash(payload.contentHash, 'contentHash');
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+        const hops = this._normalizeHops(payload.hops);
+        if (hops.includes(this.nodeId)) return;
+        const ttl = this._normalizeTtl(payload.ttl);
+
+        if (this.storage.hasManifest(contentHash)) {
+          const manifest = this.storage.getManifest(contentHash);
+          if (manifest) {
+            const out = { contentHash, manifest, originNodeId: this.nodeId };
+            if (requestId) out.requestId = requestId;
+            this._sendResponseWithLatency(peer, 'MANIFEST', out);
+          }
+          return;
+        }
+
+        if (ttl > 0 && requestId) {
+          const nextHops = [...hops, this.nodeId];
+          const forwarded = this._forwardToOtherPeers(
+            'GET_MANIFEST',
+            { contentHash, requestId, ttl: ttl - 1, hops: nextHops },
+            peer.id,
+            new Set(nextHops)
+          );
+          if (forwarded > 0) {
+            this._recordRelay(requestId, {
+              fromPeerId: peer.id,
+              type: 'MANIFEST',
+              expectedHash: contentHash,
+            });
+          }
+        }
+        return;
+      }
+
+      case 'NEW_CHUNK':
+      case 'CHUNK': {
+        const hash = assertSafeHash(payload.hash, 'hash');
+        const data = payload && payload.data;
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+        const hops = this._normalizeHops(payload.hops);
+        if (type === 'NEW_CHUNK' && hops.includes(this.nodeId)) return;
+        const ttl = this._normalizeTtl(payload.ttl);
+
+        if (typeof data !== 'string') {
+          throw new Error('Invalid chunk data');
+        }
+        const buf = Buffer.from(data, 'base64');
+        if (sha256(buf) !== hash) {
+          this.stats.chunkVerificationFailures += 1;
+          this.stats.securityBlockedCount += 1;
+          this.stats.invalidMessages += 1;
+          peer.violations += 1;
+          this.emit('chunk:verification_failed', {
+            peerId: peer.id,
+            nodeId: peer.nodeId,
+            hash,
+            requestId,
+            reason: 'SHA256_MISMATCH',
+            violations: peer.violations,
+          });
+          if (requestId) {
+            const waiter = this.pendingChunkWaiters.get(requestId);
+            if (waiter) {
+              this.pendingChunkWaiters.delete(requestId);
+              clearTimeout(waiter.timer);
+              waiter.reject(new Error('Chunk SHA-256 verification failed'));
+            }
+            this._takeRelay(requestId);
+          }
+          if (peer.violations >= this.rateLimitConfig.maxViolations) {
+            this._closePeer(peer, 1008, 'Security policy violations exceeded');
+          }
+          return;
+        }
+
+        if (type === 'CHUNK' && requestId) {
+          const waiter = this.pendingChunkWaiters.get(requestId);
+          if (waiter && waiter.expectedHash === hash) {
+            this.pendingChunkWaiters.delete(requestId);
+            clearTimeout(waiter.timer);
+            const res = this.storage.writeNetworkChunk(hash, buf, { requireInManifest: true });
+            this.emit('chunk:received', {
+              peerId: peer.id,
+              originNodeId: payload.originNodeId || peer.nodeId,
+              requestId,
+              hash,
+              size: buf.length,
+              stored: Boolean(res && res.stored),
+              deduplicated: Boolean(res && res.deduplicated),
+            });
+            waiter.resolve({
+              hash,
+              size: buf.length,
+              fromPeerId: peer.id,
+              fromNodeId: peer.nodeId,
+              originNodeId: payload.originNodeId || peer.nodeId,
+            });
+            return;
+          }
+
+          const relay = this._takeRelay(requestId);
+          if (relay && relay.type === 'CHUNK' && relay.expectedHash === hash) {
+            const target = this.peers.get(relay.fromPeerId);
+            if (target && !target.closed) {
+              this.sendToPeer(target, 'CHUNK', {
+                hash,
+                data,
+                requestId,
+                originNodeId: payload.originNodeId || peer.nodeId,
+              });
+              this.stats.relayedMessages += 1;
+            }
+            return;
+          }
+        }
+
+        if (!this.storage.isChunkReferencedByManifest(hash)) {
+          this.stats.securityBlockedCount += 1;
+          this.emit('peer:security_blocked', {
+            peerId: peer.id,
+            nodeId: peer.nodeId,
+            reason: 'CHUNK_NOT_IN_MANIFEST',
+          });
+          const errPayload = {
+            errorType: 'SECURITY_BLOCKED',
+            reason: 'CHUNK_NOT_IN_MANIFEST',
+            message: 'Chunk is not referenced by any manifest',
+          };
+          if (requestId) errPayload.requestId = requestId;
+          this.sendToPeer(peer, 'ERROR', errPayload);
+          return;
+        }
+
+        const res = this.storage.writeNetworkChunk(hash, buf, { requireInManifest: true });
+        this.emit('chunk:received', {
+          peerId: peer.id,
+          originNodeId: payload.originNodeId || peer.nodeId,
+          requestId,
+          hash,
+          size: buf.length,
+          stored: Boolean(res && res.stored),
+          deduplicated: Boolean(res && res.deduplicated),
+        });
+
+        if (type === 'NEW_CHUNK' && res && res.stored && !res.deduplicated && ttl > 0) {
+          const nextHops = [...hops, this.nodeId];
+          this._forwardToOtherPeers(
+            'NEW_CHUNK',
+            { hash, data, ttl: ttl - 1, hops: nextHops },
+            peer.id,
+            new Set(nextHops)
+          );
+        }
+        return;
+      }
+
+      case 'GET_CHUNK': {
+        const hash = assertSafeHash(payload.hash, 'hash');
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+        const hops = this._normalizeHops(payload.hops);
+        if (hops.includes(this.nodeId)) return;
+        const ttl = this._normalizeTtl(payload.ttl);
+
+        const inManifest = this.storage.isChunkReferencedByManifest(hash);
+        if (inManifest) {
+          const chunkBuf = this.storage.readNetworkChunk(hash, { requireInManifest: true });
+          if (chunkBuf) {
+            const out = { hash, data: chunkBuf.toString('base64'), originNodeId: this.nodeId };
+            if (requestId) out.requestId = requestId;
+            this._sendResponseWithLatency(peer, 'CHUNK', out);
+            return;
+          }
+        }
+
+        if (ttl > 0 && requestId) {
+          const nextHops = [...hops, this.nodeId];
+          const forwarded = this._forwardToOtherPeers(
+            'GET_CHUNK',
+            { hash, requestId, ttl: ttl - 1, hops: nextHops },
+            peer.id,
+            new Set(nextHops)
+          );
+          if (forwarded > 0) {
+            this._recordRelay(requestId, {
+              fromPeerId: peer.id,
+              type: 'CHUNK',
+              expectedHash: hash,
+            });
+            return;
+          }
+        }
+
+        if (!inManifest) {
+          this.stats.securityBlockedCount += 1;
+          this.emit('peer:security_blocked', {
+            peerId: peer.id,
+            nodeId: peer.nodeId,
+            reason: 'CHUNK_NOT_IN_MANIFEST',
+          });
+          const errPayload = {
+            errorType: 'CHUNK_NOT_IN_MANIFEST',
+            reason: 'CHUNK_NOT_IN_MANIFEST',
+            message: 'Requested chunk is not referenced by any manifest',
+          };
+          if (requestId) errPayload.requestId = requestId;
+          this.sendToPeer(peer, 'ERROR', errPayload);
+        }
+        return;
+      }
+
+      default:
+        this._recordSecurityBlock(peer, 'DISALLOWED_MESSAGE_TYPE', 'Message type is not allowed');
+    }
+  }
+
+  _resolvePeer(peerOrId) {
+    if (!peerOrId) return null;
+    if (typeof peerOrId === 'string') {
+      return this.peers.get(peerOrId) || null;
+    }
+    return peerOrId;
+  }
+
+  sendToPeer(peerOrId, type, payload = {}, msgId = null) {
+    const peer = this._resolvePeer(peerOrId);
+    if (!peer || peer.closed || peer.socket.destroyed) return false;
+
+    const id = msgId || crypto.randomBytes(16).toString('hex');
+    this._markSeen(id);
+    const envelope = JSON.stringify({
+      type,
+      id,
+      payload,
+      timestamp: Date.now(),
+    });
+
+    const ok = this._sendRawFrame(peer, envelope, OPCODES.TEXT);
+    if (ok) {
+      this.stats.messagesSent += 1;
+    }
+    return ok;
+  }
+
+  broadcast(type, payload = {}, excludePeerId = null, msgId = null) {
+    const id = msgId || crypto.randomBytes(16).toString('hex');
+    this._markSeen(id);
+    const envelope = JSON.stringify({
+      type,
+      id,
+      payload,
+      timestamp: Date.now(),
+    });
+    const payloadBuf = Buffer.from(envelope, 'utf8');
+
+    let count = 0;
+    for (const peer of this.peers.values()) {
+      if (peer.closed || !peer.handshaked) continue;
+      if (excludePeerId && peer.id === excludePeerId) continue;
+      if (this._sendRawFrame(peer, payloadBuf, OPCODES.TEXT)) {
+        this.stats.messagesSent += 1;
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  broadcastTransaction(tx) {
+    const txJson = tx && typeof tx.toJSON === 'function' ? tx.toJSON() : tx;
+    return this.broadcast('NEW_TX', { tx: txJson, ttl: this.maxRelayTtl, hops: [this.nodeId] });
+  }
+
+  broadcastBlock(block) {
+    const blockJson = block && typeof block.toJSON === 'function' ? block.toJSON() : block;
+    return this.broadcast('NEW_BLOCK', { block: blockJson, ttl: this.maxRelayTtl, hops: [this.nodeId] });
+  }
+
+  broadcastManifest(contentHash, manifest) {
+    return this.broadcast('NEW_MANIFEST', { contentHash, manifest, ttl: this.maxRelayTtl, hops: [this.nodeId] });
+  }
+
+  broadcastChunk(hash, dataBuffer) {
+    const buf = Buffer.isBuffer(dataBuffer) ? dataBuffer : Buffer.from(dataBuffer);
+    return this.broadcast('NEW_CHUNK', { hash, data: buf.toString('base64'), ttl: this.maxRelayTtl, hops: [this.nodeId] });
+  }
+
+  requestChain(peerId = null) {
+    if (peerId) {
+      return this.sendToPeer(peerId, 'GET_CHAIN', {}) ? 1 : 0;
+    }
+    return this.broadcast('GET_CHAIN', {});
+  }
+
+  requestManifest(contentHash, peerId = null) {
+    assertSafeHash(contentHash, 'contentHash');
+    const payload = {
+      contentHash,
+      requestId: crypto.randomBytes(16).toString('hex'),
+      ttl: this.maxRelayTtl,
+      hops: [this.nodeId],
+    };
+    if (peerId) {
+      return this.sendToPeer(peerId, 'GET_MANIFEST', payload) ? 1 : 0;
+    }
+    return this.broadcast('GET_MANIFEST', payload);
+  }
+
+  requestChunk(hash, peerId = null) {
+    assertSafeHash(hash, 'hash');
+    const payload = {
+      hash,
+      requestId: crypto.randomBytes(16).toString('hex'),
+      ttl: this.maxRelayTtl,
+      hops: [this.nodeId],
+    };
+    if (peerId) {
+      return this.sendToPeer(peerId, 'GET_CHUNK', payload) ? 1 : 0;
+    }
+    return this.broadcast('GET_CHUNK', payload);
+  }
+
+  getPeersByLatency() {
+    const list = [];
+    for (const p of this.peers.values()) {
+      if (!p.closed && p.handshaked) list.push(p);
+    }
+    list.sort((a, b) => {
+      const ra = a.rttMs !== null ? a.rttMs : Infinity;
+      const rb = b.rttMs !== null ? b.rttMs : Infinity;
+      if (ra !== rb) return ra - rb;
+      return String(a.nodeId || '').localeCompare(String(b.nodeId || ''));
+    });
+    return list;
+  }
+
+  _requestManifestFromPeer(peer, contentHash, timeoutMs) {
+    const requestId = crypto.randomBytes(16).toString('hex');
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingManifestWaiters.delete(requestId)) {
+          reject(new Error('Manifest request timeout'));
+        }
+      }, timeoutMs);
+      timer.unref();
+
+      this.pendingManifestWaiters.set(requestId, {
+        expectedHash: contentHash,
+        peerId: peer.id,
+        timer,
+        resolve,
+        reject,
+      });
+
+      const sent = this.sendToPeer(peer, 'GET_MANIFEST', {
+        contentHash,
+        requestId,
+        ttl: this.maxRelayTtl,
+        hops: [this.nodeId],
+      });
+      if (!sent) {
+        this.pendingManifestWaiters.delete(requestId);
+        clearTimeout(timer);
+        reject(new Error('Failed to send GET_MANIFEST'));
+      }
+    });
+  }
+
+  _requestChunkFromPeer(peer, hash, timeoutMs) {
+    const requestId = crypto.randomBytes(16).toString('hex');
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingChunkWaiters.delete(requestId)) {
+          reject(new Error('Chunk request timeout'));
+        }
+      }, timeoutMs);
+      timer.unref();
+
+      this.pendingChunkWaiters.set(requestId, {
+        expectedHash: hash,
+        peerId: peer.id,
+        timer,
+        resolve,
+        reject,
+      });
+
+      const sent = this.sendToPeer(peer, 'GET_CHUNK', {
+        hash,
+        requestId,
+        ttl: this.maxRelayTtl,
+        hops: [this.nodeId],
+      });
+      if (!sent) {
+        this.pendingChunkWaiters.delete(requestId);
+        clearTimeout(timer);
+        reject(new Error('Failed to send GET_CHUNK'));
+      }
+    });
+  }
+
+  async syncContent(contentHash, { timeoutMs = 15000, perPeerTimeoutMs = 2000 } = {}) {
+    assertSafeHash(contentHash, 'contentHash');
+
+    const deadline = Date.now() + timeoutMs;
+    const sources = {};
+    const peerOrderUsed = [];
+    let fallbacksTriggered = 0;
+    let fetchedChunks = 0;
+
+    if (!this.storage.hasManifest(contentHash)) {
+      while (!this.storage.hasManifest(contentHash) && Date.now() < deadline) {
+        const candidates = this.getPeersByLatency();
+        if (candidates.length === 0) {
+          await new Promise((r) => setTimeout(r, 100));
+          continue;
+        }
+        for (const peer of candidates) {
+          if (this.storage.hasManifest(contentHash)) break;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          if (!peerOrderUsed.includes(peer.nodeId)) peerOrderUsed.push(peer.nodeId);
+          try {
+            await this._requestManifestFromPeer(peer, contentHash, Math.min(perPeerTimeoutMs, remaining));
+            break;
+          } catch (_err) {
+            fallbacksTriggered += 1;
+          }
+        }
+        if (!this.storage.hasManifest(contentHash) && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+      }
+      if (!this.storage.hasManifest(contentHash)) {
+        throw new Error(`Timeout (${timeoutMs}ms) waiting for manifest ${contentHash}`);
+      }
+    }
+
+    const manifest = this.storage.getManifest(contentHash);
+    let missing = this.storage.getMissingChunks(contentHash);
+
+    for (const chunkHash of missing) {
+      if (!this.storage.isChunkReferencedByManifest(chunkHash)) continue;
+      let obtained = this.storage.hasChunk(chunkHash);
+      while (!obtained && Date.now() < deadline) {
+        const candidates = this.getPeersByLatency();
+        if (candidates.length === 0) {
+          await new Promise((r) => setTimeout(r, 100));
+          continue;
+        }
+        for (const peer of candidates) {
+          if (this.storage.hasChunk(chunkHash)) {
+            obtained = true;
+            break;
+          }
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          if (!peerOrderUsed.includes(peer.nodeId)) peerOrderUsed.push(peer.nodeId);
+          try {
+            const res = await this._requestChunkFromPeer(peer, chunkHash, Math.min(perPeerTimeoutMs, remaining));
+            sources[chunkHash] = res.originNodeId || res.fromNodeId || peer.nodeId;
+            fetchedChunks += 1;
+            obtained = true;
+            break;
+          } catch (_err) {
+            fallbacksTriggered += 1;
+          }
+        }
+        if (!obtained && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+      }
+      if (!obtained) {
+        throw new Error(`Timeout (${timeoutMs}ms) waiting for chunk ${chunkHash} of ${contentHash}`);
+      }
+    }
+
+    const verification = this.storage.verifyManifestAndChunks(contentHash);
+    if (!verification.valid) {
+      throw new Error(`Content verification failed for ${contentHash}: ${verification.errors.join('; ')}`);
+    }
+
+    return {
+      contentHash,
+      manifest,
+      totalChunks: manifest.chunks.length,
+      fetchedChunks,
+      sources,
+      peerOrderUsed,
+      fallbacksTriggered,
+      verified: true,
+    };
+  }
+
+  getPeers() {
+    const list = [];
+    for (const peer of this.peers.values()) {
+      if (!peer.closed) {
+        list.push(this._peerSummary(peer));
+      }
+    }
+    return list;
+  }
+
+  getKnownPeers() {
+    this._pruneKnownPeers();
+    const list = [];
+    for (const kp of this.knownPeers.values()) {
+      const item = {
+        nodeId: kp.nodeId,
+        publicKey: kp.publicKey,
+        chainHeight: kp.chainHeight,
+        region: kp.region,
+        rttMs: kp.rttMs,
+        lastSeen: kp.lastSeen,
+      };
+      if (kp.endpoint && isAuthorizedPeerEndpoint(kp.endpoint, { localMode: this.localMode })) {
+        item.endpoint = kp.endpoint;
+      }
+      list.push(item);
+    }
+    return list;
+  }
+
+  getStats() {
+    this._pruneKnownPeers();
+    return {
+      nodeId: this.nodeId,
+      publicKey: this.publicKey,
+      region: this.region,
+      localMode: this.localMode,
+      port: this.port,
+      peerCount: this.getPeers().length,
+      knownPeerCount: this.knownPeers.size,
+      messagesReceived: this.stats.messagesReceived,
+      messagesSent: this.stats.messagesSent,
+      bytesReceived: this.stats.bytesReceived,
+      bytesSent: this.stats.bytesSent,
+      rateLimitedCount: this.stats.rateLimitedCount,
+      invalidMessages: this.stats.invalidMessages,
+      securityBlockedCount: this.stats.securityBlockedCount,
+      rejectedPeerAddresses: this.stats.rejectedPeerAddresses,
+      relayedMessages: this.stats.relayedMessages,
+      chunkVerificationFailures: this.stats.chunkVerificationFailures,
+      chainHeight: this._getChainHeight(),
+    };
+  }
+}
+
+module.exports = {
+  P2PNode,
+  encodeFrame,
+  decodeFrames,
+  PROTOCOL_VERSION,
+  isPrivateOrLocalHost,
+  isAuthorizedPeerEndpoint,
+  validateIncomingMessageSecurity,
+  ALLOWED_MESSAGE_TYPES,
+};
