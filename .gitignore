@@ -1,0 +1,19 @@
+# Private node state & keys (NEVER commit these!)
+data/
+wallet.json
+chain.json
+profile-keys.json
+*.pid
+*.log
+.env
+.env.*
+
+# Local test artifacts
+archivo*.txt
+recuperado*.txt
+portal*.html
+
+# Dependencies & OS noise
+node_modules/
+.DS_Store
+Thumbs.db
