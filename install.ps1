@@ -365,7 +365,7 @@ try {
     $menuCmdPath = Join-Path $BinDir 'chain-menu.cmd'
     $startupVbsPath = Join-Path $StartupDir 'mi-chain-nodo.vbs'
 
-    $nodoArgs = "nodo --data-dir `"$cmdData`" --port $Port --api-port $ApiPort"
+    $nodoArgs = "nodo --data-dir `"$cmdData`" --port $Port --api-port $ApiPort --block-interval-ms 1200000"
     if ($Local) {
         $nodoArgs = "$nodoArgs --local"
     }
@@ -378,7 +378,7 @@ try {
         $nodoArgs = "$nodoArgs --peers `"$cmdBoot`""
     }
     if ($EffectiveAutoMine) {
-        $nodoArgs = "$nodoArgs --mine-loop --mine-interval-ms 3000"
+        $nodoArgs = "$nodoArgs --mine-loop --mine-interval-ms 1200000"
     }
 
     $crlf = "`r`n"
@@ -679,14 +679,16 @@ switch (`$NormAction) {
     Write-Host "  Carpeta instalada : $InstallDir"
     Write-Host "  Datos persistidos : $DataDir"
     Write-Host "  Node.js usado     : $nodeVersionDisplay ($NodeExe)"
-    $mineDesc = if ($EffectiveAutoMine) { 'ACTIVO por defecto (--mine-loop --mine-interval-ms 3000)' } else { 'DESACTIVADO (-NoAutoMine)' }
+    $mineDesc = if ($EffectiveAutoMine) { 'ACTIVO (2 tokens cada 20 min, auto-reconexion)' } else { 'DESACTIVADO (-NoAutoMine)' }
     Write-Host "  Auto-minado       : $mineDesc"
+    Write-Host "  Directorio web    : $apiUrl/"
     Write-Host ''
     Write-Host '  Comandos listos para usar:' -ForegroundColor Yellow
-    Write-Host '    chain-menu     -> Abre el menu interactivo (1/2/3/4/0)'
+    Write-Host '    chain-menu     -> Abre el menu interactivo (1/2/3/4/5/0)'
     Write-Host '    chain-privada  -> Muestra tu clave privada local (NO la compartas nunca)'
     Write-Host '    chain-publica  -> Muestra tu clave publica, wallet, nodeId y enlaces .chain'
-    Write-Host '                      (opcional: chain-publica mi-enlace.chain)'
+    Write-Host '                      (web publica: chain-publica mi-web.chain'
+    Write-Host '                       o chain-publica mi-web.chain --file mi-pagina.html)'
     Write-Host '    chain-minar    -> Inicia y muestra el minado en vivo en la terminal'
     Write-Host '    chain-servicio -> Controla el nodo en segundo plano (enable/disable/start/stop/status)'
     Write-Host '    chain-nodo     -> Inicia tu nodo en primer plano (logs visibles en consola)'
