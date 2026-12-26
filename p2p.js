@@ -62,6 +62,7 @@ const ALLOWED_MESSAGE_TYPES = Object.freeze(new Set([
   'GET_CHUNK',
   'CHUNK',
   'PEER_EXCHANGE',
+  'GATEWAY_EXCHANGE',
 ]));
 
 const FORBIDDEN_PAYLOAD_KEYS = Object.freeze(new Set([
@@ -254,6 +255,63 @@ function isAuthorizedPeerEndpoint(urlStr, { localMode = false } = {}) {
     return false;
   }
   return true;
+}
+
+function isAuthorizedGatewayUrl(urlStr, { localMode = false } = {}) {
+  if (typeof urlStr !== 'string') return null;
+  const trimmed = urlStr.trim();
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch (_err) {
+    return null;
+  }
+
+  if (parsed.username || parsed.password) return null;
+  if (parsed.search || parsed.hash) return null;
+  if (parsed.pathname !== '' && parsed.pathname !== '/') return null;
+
+  if (parsed.port) {
+    if (!/^\d+$/.test(parsed.port)) return null;
+    const port = Number(parsed.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  }
+
+  const host = parsed.hostname.toLowerCase();
+  if (!host) return null;
+  const isLoopback = host === '127.0.0.1' || host === 'localhost';
+
+  if (parsed.protocol === 'https:') {
+    if (!localMode && isPrivateOrLocalHost(host)) {
+      return null;
+    }
+  } else if (parsed.protocol === 'http:') {
+    if (!(localMode && isLoopback)) {
+      return null;
+    }
+  } else {
+    return null;
+  }
+
+  // Reject disguised numeric/hex IPv4 literals
+  if (!IPV4_STRICT_RE.test(host) && /^(?:\d+|0x[0-9a-f]+)(?:\.(?:\d+|0x[0-9a-f]+))*$/i.test(host)) {
+    return null;
+  }
+
+  return parsed.origin;
+}
+
+function sanitizeGatewayDomain(domain, { localMode = false } = {}) {
+  if (typeof domain !== 'string') return null;
+  const norm = domain.trim().toLowerCase().replace(/\.+$/, '');
+  if (!norm || norm.length > 253) return null;
+  if (/\s|[:/?#@]/.test(norm) || norm.includes('..')) return null;
+  if (!/^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$/.test(norm)) return null;
+  if (!localMode && isPrivateOrLocalHost(norm)) return null;
+  if (!localMode && IPV4_STRICT_RE.test(norm)) return null;
+  return norm;
 }
 
 function hasForbiddenKeyRecursive(value, depth = 0, seen = new WeakSet()) {
@@ -561,6 +619,10 @@ class P2PNode extends EventEmitter {
     pingIntervalMs = 5000,
     peerExchangeIntervalMs = 10000,
     peerTtlMs = 60000,
+    publicGatewayUrl = null,
+    publicGatewayDomain = null,
+    gatewayExchangeIntervalMs = 60000,
+    gatewayTtlMs = 5 * 60 * 1000,
   } = {}) {
     super();
 
@@ -605,6 +667,33 @@ class P2PNode extends EventEmitter {
     this.peerExchangeIntervalMs =
       Number.isInteger(peerExchangeIntervalMs) && peerExchangeIntervalMs > 0 ? peerExchangeIntervalMs : 10000;
     this.peerTtlMs = Number.isInteger(peerTtlMs) && peerTtlMs > 0 ? peerTtlMs : 60000;
+    this.gatewayExchangeIntervalMs =
+      Number.isInteger(gatewayExchangeIntervalMs) && gatewayExchangeIntervalMs > 0
+        ? gatewayExchangeIntervalMs
+        : 60000;
+    this.gatewayTtlMs = Number.isInteger(gatewayTtlMs) && gatewayTtlMs > 0
+      ? gatewayTtlMs
+      : 5 * 60 * 1000;
+
+    if (publicGatewayUrl !== null && publicGatewayUrl !== undefined && String(publicGatewayUrl).trim() !== '') {
+      const normalizedGw = isAuthorizedGatewayUrl(String(publicGatewayUrl), { localMode: this.localMode });
+      if (!normalizedGw) {
+        throw new Error(`Unauthorized or invalid publicGatewayUrl: ${publicGatewayUrl}`);
+      }
+      this.publicGatewayUrl = normalizedGw;
+    } else {
+      this.publicGatewayUrl = null;
+    }
+
+    if (publicGatewayDomain !== null && publicGatewayDomain !== undefined && String(publicGatewayDomain).trim() !== '') {
+      const normalizedDom = sanitizeGatewayDomain(String(publicGatewayDomain), { localMode: this.localMode });
+      if (!normalizedDom) {
+        throw new Error(`Invalid or unauthorized publicGatewayDomain: ${publicGatewayDomain}`);
+      }
+      this.publicGatewayDomain = normalizedDom;
+    } else {
+      this.publicGatewayDomain = null;
+    }
 
     this.rateLimitConfig = {
       maxMessages: Number.isInteger(rateLimit.maxMessages) && rateLimit.maxMessages > 0
@@ -626,6 +715,7 @@ class P2PNode extends EventEmitter {
     this.peers = new Map();
     this.knownNodeKeys = new Map();
     this.knownPeers = new Map();
+    this.knownGateways = new Map();
     this.dialBackoff = new Map();
     this.pendingRelays = new Map();
     this.pendingChunkWaiters = new Map();
@@ -634,6 +724,7 @@ class P2PNode extends EventEmitter {
     this.seenMessages = new Map();
     this.activeTimers = new Set();
     this.peerExchangeTimer = null;
+    this.gatewayExchangeTimer = null;
     this.nextPeerSeq = 1;
 
     this.stats = {
@@ -666,6 +757,10 @@ class P2PNode extends EventEmitter {
     if (this.peerExchangeTimer) {
       clearInterval(this.peerExchangeTimer);
       this.peerExchangeTimer = null;
+    }
+    if (this.gatewayExchangeTimer) {
+      clearInterval(this.gatewayExchangeTimer);
+      this.gatewayExchangeTimer = null;
     }
     for (const t of this.activeTimers) {
       clearTimeout(t);
@@ -1050,6 +1145,15 @@ class P2PNode extends EventEmitter {
       }
     }, this.peerExchangeIntervalMs);
     this.peerExchangeTimer.unref();
+
+    this.gatewayExchangeTimer = setInterval(() => {
+      if (!this.running) return;
+      this._pruneKnownGateways();
+      if (this.getPeers().some((p) => p.handshaked) && (this.publicGatewayUrl || this.knownGateways.size > 0)) {
+        this._sendGatewayExchange();
+      }
+    }, this.gatewayExchangeIntervalMs);
+    this.gatewayExchangeTimer.unref();
 
     this.emit('listening', { host: this.host, port: this.port, nodeId: this.nodeId });
     return { host: this.host, port: this.port, nodeId: this.nodeId };
@@ -1967,6 +2071,10 @@ class P2PNode extends EventEmitter {
       this.emit('peer:handshake', this._peerSummary(peer));
     }
 
+    if (this.publicGatewayUrl || this.knownGateways.size > 0) {
+      this._sendGatewayExchange(peer);
+    }
+
     if (peer.remoteChainHeight > this._getChainHeight()) {
       this.requestChain(peer.id);
     }
@@ -2009,6 +2117,9 @@ class P2PNode extends EventEmitter {
     }
 
     this._sendPeerExchange(peer);
+    if (this.publicGatewayUrl || this.knownGateways.size > 0) {
+      this._sendGatewayExchange(peer);
+    }
     this._resolveHandshakeWaiter(peer, null);
 
     if (peer.remoteChainHeight > this._getChainHeight()) {
@@ -2040,8 +2151,206 @@ class P2PNode extends EventEmitter {
     return forwarded;
   }
 
+  _pruneKnownGateways(now = Date.now()) {
+    const cutoff = now - this.gatewayTtlMs;
+    for (const [nId, entry] of this.knownGateways.entries()) {
+      if (!entry || entry.timestamp < cutoff) {
+        this.knownGateways.delete(nId);
+      }
+    }
+    while (this.knownGateways.size > 100) {
+      let oldestKey = null;
+      let oldestTs = Infinity;
+      for (const [k, v] of this.knownGateways.entries()) {
+        if (v.timestamp < oldestTs) {
+          oldestTs = v.timestamp;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey === null) break;
+      this.knownGateways.delete(oldestKey);
+    }
+  }
+
+  _buildSelfGatewayEntry() {
+    if (!this.publicGatewayUrl) return null;
+    const timestamp = Date.now();
+    const canonical = {
+      type: 'GATEWAY_ANNOUNCE',
+      nodeId: this.nodeId,
+      publicKey: this.publicKey,
+      gatewayUrl: this.publicGatewayUrl,
+      gatewayDomain: this.publicGatewayDomain,
+      region: this.region,
+      timestamp,
+    };
+    const signature = this.wallet.sign(canonical);
+    return {
+      nodeId: this.nodeId,
+      publicKey: this.publicKey,
+      gatewayUrl: this.publicGatewayUrl,
+      gatewayDomain: this.publicGatewayDomain,
+      region: this.region,
+      chainHeight: this._getChainHeight(),
+      timestamp,
+      signature,
+    };
+  }
+
+  _buildGatewayExchangePayload(entries = null, ttl = this.maxRelayTtl, hops = [this.nodeId]) {
+    this._pruneKnownGateways();
+    let list;
+    if (Array.isArray(entries)) {
+      list = entries.slice(0, 25);
+    } else {
+      list = [];
+      const selfEntry = this._buildSelfGatewayEntry();
+      if (selfEntry) list.push(selfEntry);
+      for (const entry of this.knownGateways.values()) {
+        if (list.length >= 25) break;
+        list.push(entry);
+      }
+    }
+    return { gateways: list, ttl, hops };
+  }
+
+  _sendGatewayExchange(peer = null) {
+    const payload = this._buildGatewayExchangePayload(null, this.maxRelayTtl, [this.nodeId]);
+    if (payload.gateways.length === 0) return;
+    if (peer) {
+      if (!peer.closed && peer.handshaked) {
+        this.sendToPeer(peer, 'GATEWAY_EXCHANGE', payload);
+      }
+      return;
+    }
+    this.broadcast('GATEWAY_EXCHANGE', payload);
+  }
+
   _dispatchProtocolMessage(peer, type, payload, msgId) {
     switch (type) {
+      case 'GATEWAY_EXCHANGE': {
+        if (!Array.isArray(payload.gateways)) return;
+        const hops = this._normalizeHops(payload.hops);
+        if (hops.includes(this.nodeId)) return;
+        const ttl = this._normalizeTtl(payload.ttl);
+        const now = Date.now();
+        this._pruneKnownGateways(now);
+
+        const slice = payload.gateways.slice(0, 25);
+        const updatedEntries = [];
+
+        for (const entry of slice) {
+          if (!entry || typeof entry !== 'object') continue;
+          if (typeof entry.nodeId !== 'string' || !validatePublicKey(entry.publicKey)) {
+            this.stats.securityBlockedCount += 1;
+            this.stats.invalidMessages += 1;
+            peer.violations += 1;
+            continue;
+          }
+          if (entry.nodeId === this.nodeId) continue;
+          if (entry.nodeId !== deriveNodeId(entry.publicKey)) {
+            this.stats.securityBlockedCount += 1;
+            this.stats.invalidMessages += 1;
+            peer.violations += 1;
+            this.emit('peer:security_blocked', { peerId: peer.id, nodeId: peer.nodeId, reason: 'GATEWAY_NODE_ID_MISMATCH' });
+            continue;
+          }
+          if (this.knownNodeKeys.has(entry.nodeId) && this.knownNodeKeys.get(entry.nodeId) !== entry.publicKey) {
+            this.stats.securityBlockedCount += 1;
+            this.stats.invalidMessages += 1;
+            peer.violations += 1;
+            this.emit('peer:security_blocked', { peerId: peer.id, nodeId: peer.nodeId, reason: 'GATEWAY_KEY_MISMATCH' });
+            continue;
+          }
+          if (
+            typeof entry.timestamp !== 'number' ||
+            !Number.isFinite(entry.timestamp) ||
+            now - entry.timestamp > this.gatewayTtlMs ||
+            entry.timestamp > now + 300000
+          ) {
+            continue;
+          }
+          const normalizedUrl = isAuthorizedGatewayUrl(entry.gatewayUrl, { localMode: this.localMode });
+          if (!normalizedUrl) {
+            this.stats.rejectedPeerAddresses += 1;
+            this.stats.securityBlockedCount += 1;
+            this.emit('peer:security_blocked', { peerId: peer.id, nodeId: peer.nodeId, reason: 'UNAUTHORIZED_GATEWAY_URL' });
+            continue;
+          }
+          let gatewayDomain = null;
+          if (entry.gatewayDomain !== null && entry.gatewayDomain !== undefined) {
+            const sanitizedDom = sanitizeGatewayDomain(entry.gatewayDomain, { localMode: this.localMode });
+            if (!sanitizedDom || sanitizedDom !== entry.gatewayDomain) {
+              this.stats.securityBlockedCount += 1;
+              continue;
+            }
+            gatewayDomain = sanitizedDom;
+          }
+          const region = entry.region !== null && entry.region !== undefined ? sanitizeRegion(entry.region) : null;
+          const canonical = {
+            type: 'GATEWAY_ANNOUNCE',
+            nodeId: entry.nodeId,
+            publicKey: entry.publicKey,
+            gatewayUrl: entry.gatewayUrl,
+            gatewayDomain: entry.gatewayDomain === undefined ? null : entry.gatewayDomain,
+            region: entry.region === undefined ? null : entry.region,
+            timestamp: entry.timestamp,
+          };
+          if (typeof entry.signature !== 'string' || !verifySignature(entry.publicKey, canonical, entry.signature)) {
+            this.stats.securityBlockedCount += 1;
+            this.stats.invalidMessages += 1;
+            peer.violations += 1;
+            this.emit('peer:security_blocked', { peerId: peer.id, nodeId: peer.nodeId, reason: 'INVALID_GATEWAY_SIGNATURE' });
+            continue;
+          }
+
+          this._recordKnownNodeKey(entry.nodeId, entry.publicKey);
+          const existing = this.knownGateways.get(entry.nodeId);
+          if (existing && existing.timestamp >= entry.timestamp) {
+            continue;
+          }
+
+          const stored = {
+            nodeId: entry.nodeId,
+            publicKey: entry.publicKey,
+            gatewayUrl: normalizedUrl,
+            gatewayDomain,
+            region,
+            chainHeight: Number.isInteger(entry.chainHeight) ? entry.chainHeight : 0,
+            timestamp: entry.timestamp,
+            signature: entry.signature,
+          };
+          this.knownGateways.set(entry.nodeId, stored);
+          updatedEntries.push(stored);
+          this.emit('gateway:discovered', {
+            nodeId: stored.nodeId,
+            gatewayUrl: stored.gatewayUrl,
+            gatewayDomain: stored.gatewayDomain,
+            region: stored.region,
+            chainHeight: stored.chainHeight,
+            timestamp: stored.timestamp,
+          });
+        }
+
+        this._pruneKnownGateways(now);
+
+        if (peer.violations >= this.rateLimitConfig.maxViolations) {
+          this._closePeer(peer, 1008, 'Security policy violations exceeded');
+          return;
+        }
+
+        if (updatedEntries.length > 0 && ttl > 0) {
+          const nextHops = [...hops, this.nodeId];
+          this._forwardToOtherPeers(
+            'GATEWAY_EXCHANGE',
+            this._buildGatewayExchangePayload(updatedEntries, ttl - 1, nextHops),
+            peer.id,
+            new Set(nextHops)
+          );
+        }
+        return;
+      }
+
       case 'PEER_EXCHANGE': {
         if (!Array.isArray(payload.peers)) return;
         const hops = this._normalizeHops(payload.hops);
@@ -2871,8 +3180,37 @@ class P2PNode extends EventEmitter {
     return list;
   }
 
+  getKnownGateways({ includeSelf = true } = {}) {
+    this._pruneKnownGateways();
+    const list = [];
+    if (includeSelf && this.publicGatewayUrl) {
+      list.push({
+        nodeId: this.nodeId,
+        gatewayUrl: this.publicGatewayUrl,
+        gatewayDomain: this.publicGatewayDomain,
+        region: this.region,
+        chainHeight: this._getChainHeight(),
+        timestamp: Date.now(),
+        isSelf: true,
+      });
+    }
+    for (const gw of this.knownGateways.values()) {
+      list.push({
+        nodeId: gw.nodeId,
+        gatewayUrl: gw.gatewayUrl,
+        gatewayDomain: gw.gatewayDomain,
+        region: gw.region,
+        chainHeight: gw.chainHeight,
+        timestamp: gw.timestamp,
+        isSelf: false,
+      });
+    }
+    return list;
+  }
+
   getStats() {
     this._pruneKnownPeers();
+    this._pruneKnownGateways();
     return {
       nodeId: this.nodeId,
       publicKey: this.publicKey,
@@ -2881,6 +3219,7 @@ class P2PNode extends EventEmitter {
       port: this.port,
       peerCount: this.getPeers().length,
       knownPeerCount: this.knownPeers.size,
+      knownGatewayCount: this.knownGateways.size,
       messagesReceived: this.stats.messagesReceived,
       messagesSent: this.stats.messagesSent,
       bytesReceived: this.stats.bytesReceived,
@@ -2903,6 +3242,7 @@ module.exports = {
   PROTOCOL_VERSION,
   isPrivateOrLocalHost,
   isAuthorizedPeerEndpoint,
+  isAuthorizedGatewayUrl,
   validateIncomingMessageSecurity,
   ALLOWED_MESSAGE_TYPES,
 };
