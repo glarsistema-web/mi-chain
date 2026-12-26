@@ -570,33 +570,55 @@ switch (`$NormAction) {
     'stop' {
         `$trackedPid = Read-TrackedPid
         `$stopped = `$false
+        `$stopFailedPid = `$null
         if (`$null -ne `$trackedPid) {
             if (Test-IsOurNodeProcess -ProcessId `$trackedPid) {
-                Stop-Process -Id `$trackedPid -Force -ErrorAction SilentlyContinue
+                try {
+                    Stop-Process -Id `$trackedPid -Force -ErrorAction Stop
+                } catch {
+                    `$stopFailedPid = `$trackedPid
+                }
                 for (`$i = 0; `$i -lt 20; `$i++) {
                     if (-not (Get-Process -Id `$trackedPid -ErrorAction SilentlyContinue)) { break }
                     Start-Sleep -Milliseconds 150
                 }
-                `$stopped = `$true
+                if (-not (Get-Process -Id `$trackedPid -ErrorAction SilentlyContinue)) {
+                    `$stopped = `$true
+                    `$stopFailedPid = `$null
+                } else {
+                    `$stopFailedPid = `$trackedPid
+                }
             }
-            if ((Test-Path -LiteralPath `$PidFilePath) -and ((Read-TrackedPid) -eq `$trackedPid -or -not (Test-IsOurNodeProcess -ProcessId `$trackedPid))) {
+            if (`$null -eq `$stopFailedPid -and (Test-Path -LiteralPath `$PidFilePath) -and ((Read-TrackedPid) -eq `$trackedPid -or -not (Test-IsOurNodeProcess -ProcessId `$trackedPid))) {
                 Remove-Item -LiteralPath `$PidFilePath -Force -ErrorAction SilentlyContinue
             }
         }
-        if (-not `$stopped) {
+        if (-not `$stopped -and `$null -eq `$stopFailedPid) {
             `$legacyPid = Find-LegacyNodePidByWallet
             if (`$null -ne `$legacyPid) {
-                Stop-Process -Id `$legacyPid -Force -ErrorAction SilentlyContinue
+                try {
+                    Stop-Process -Id `$legacyPid -Force -ErrorAction Stop
+                } catch {
+                    `$stopFailedPid = `$legacyPid
+                }
                 for (`$i = 0; `$i -lt 20; `$i++) {
                     if (-not (Get-Process -Id `$legacyPid -ErrorAction SilentlyContinue)) { break }
                     Start-Sleep -Milliseconds 150
                 }
-                `$trackedPid = `$legacyPid
-                `$stopped = `$true
+                if (-not (Get-Process -Id `$legacyPid -ErrorAction SilentlyContinue)) {
+                    `$trackedPid = `$legacyPid
+                    `$stopped = `$true
+                    `$stopFailedPid = `$null
+                } else {
+                    `$stopFailedPid = `$legacyPid
+                }
             }
         }
         `$st = Get-ServiceStatus
-        if (`$stopped) {
+        if (`$null -ne `$stopFailedPid) {
+            Write-Result -StatusObj `$st -Message "[ERROR] No se pudo detener el nodo (PID=`$stopFailedPid). Si se inicio como Administrador, ejecuta en PowerShell como Administrador: Stop-Process -Id `$stopFailedPid -Force"
+            exit 1
+        } elseif (`$stopped) {
             Write-Result -StatusObj `$st -Message "[OK] Nodo detenido correctamente (PID=`$trackedPid)."
         } else {
             Write-Result -StatusObj `$st -Message '[INFO] No se encontro un proceso de nodo activo controlado por node.pid ni por wallet.json local.'
