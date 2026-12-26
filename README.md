@@ -112,6 +112,11 @@ node index.js dns --dns-port 5353 --gateway-ip 127.0.0.1 --dns-sources http://12
 - Registro **`TXT`**: devuelve `contentHash=<SHA256> block=<idx> public=<true|false>`.
 - Dominios `.chain` inexistentes devuelven `NXDOMAIN` (sin fugas al DNS externo). Dominios que no son `.chain` devuelven `REFUSED` salvo que habilites `--upstream-dns 1.1.1.1:53`.
 
+## Enrutamiento por cebolla (`onion.js`) y soporte IPv4/IPv6 dual-stack
+
+- **`onion.js` (rotación de circuito y claves efímeras por petición):** los nodos intercambian su clave pública **X25519** firmada con ECDSA en `HELLO`/`PEER_EXCHANGE`. Cada llamada `p2p.onionRequest(...)` construye un circuito aleatorio de hasta **3 saltos** (`Entrada → Intermedio → Salida`) con claves efímeras independientes (`ECDH X25519` + `HKDF-SHA256` + `AES-256-GCM`) que se destruyen al terminar (*forward secrecy*), usando `hopId` distintos en cada salto para que ningún intermediario vea la ruta completa ni el origen.
+- **Dual-stack IPv4/IPv6:** puedes iniciar `p2p` o `relay` con `--host ::` / `--relay-host ::` para aceptar conexiones IPv4 e IPv6 en el mismo puerto, y conectar con URLs `ws://[2001:db8::1]:3001` o `wss://[2001:db8::1]:4400/tunnel` (las IPv6 privadas/loopback siguen bloqueadas fuera de `--local`).
+
 ## Requisitos mínimos
 
 - 1 vCPU, 256–512 MB de RAM (recomendado 1 GB) y ~100 MB de disco (+ espacio para archivos cifrados).
