@@ -60,6 +60,28 @@ La API y el visor solo escuchan en `127.0.0.1` (nunca se exponen a Internet):
   - Solo se abren con su clave secreta fuera de banda: `http://127.0.0.1:4001/ver/mi-doc.chain?key=CLAVE_HEX`.
 - Estado JSON: `http://127.0.0.1:4001/status` | Peers RTT: `http://127.0.0.1:4001/peers`
 
+## Gateways federados de solo lectura (acceso móvil sin punto único)
+
+Cualquier nodo voluntario puede levantar un **gateway público de solo lectura** separado de la API privada (`4001`), y anunciarlo por P2P (`GATEWAY_EXCHANGE` firmado con ECDSA) para que **todos los nodos** descubran los gateways activos de la comunidad:
+
+```sh
+node index.js gateway \
+  --port 3005 \
+  --gateway-port 4002 \
+  --gateway-domain systemgto.date \
+  --public-gateway https://systemgto.date \
+  --peers ws://IP_BOOTSTRAP:3001
+```
+
+- **Estrictamente solo lectura:** solo acepta `GET`/`HEAD` (`405` en escrituras), bloquea `/mine`, `/publish`, `/update-name`, `/transfer`, `/fetch`, `/status`, `/peers`, `/chain` y **rechaza páginas privadas (`403`)** sin aceptar `?key=`.
+- **Traducción automática por subdominio:** con `--gateway-domain systemgto.date`, `https://web.systemgto.date` resuelve `web.chain` automáticamente (y `https://systemgto.date/` muestra el directorio de páginas públicas + los demás gateways federados activos).
+- **Resolver DNS JSON:** `/dns` y `/dns/<nombre.chain>`, más `/health`.
+- **Túnel HTTPS saliente (sin abrir puertos en tu router):** apunta el túnel **únicamente** al puerto del gateway (`4002`), nunca al puerto privado `4001`:
+  ```sh
+  cloudflared tunnel --url http://127.0.0.1:4002
+  ```
+- Si un gateway se apaga, las páginas `.chain` y los chunks siguen vivos en los nodos y cualquier visitante usa otro gateway federado de la lista.
+
 ## Requisitos mínimos
 
 - 1 vCPU, 256–512 MB de RAM (recomendado 1 GB) y ~100 MB de disco (+ espacio para archivos cifrados).
