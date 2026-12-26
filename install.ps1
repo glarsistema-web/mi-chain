@@ -457,6 +457,28 @@ function Read-TrackedPid {
     return `$null
 }
 
+function Find-LegacyNodePidByWallet {
+    `$walletFile = Join-Path `$DataDir 'wallet.json'
+    if (-not (Test-Path -LiteralPath `$walletFile)) { return `$null }
+    try {
+        `$walletObj = Get-Content -LiteralPath `$walletFile -Raw -ErrorAction Stop | ConvertFrom-Json
+        `$statusObj = Invoke-RestMethod -Uri `$ApiStatusUrl -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+        if (-not `$walletObj.address -or `$statusObj.walletAddress -ne `$walletObj.address) {
+            return `$null
+        }
+        `$conn = Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort `$ApiPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (`$null -ne `$conn -and `$conn.OwningProcess -gt 0) {
+            `$proc = Get-Process -Id `$conn.OwningProcess -ErrorAction SilentlyContinue
+            if (`$null -ne `$proc -and `$proc.ProcessName -match '^node(\.exe)?$') {
+                return [int]`$conn.OwningProcess
+            }
+        }
+    } catch {
+        return `$null
+    }
+    return `$null
+}
+
 function Test-ApiAlive {
     try {
         `$null = Invoke-RestMethod -Uri `$ApiStatusUrl -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
@@ -561,11 +583,23 @@ switch (`$NormAction) {
                 Remove-Item -LiteralPath `$PidFilePath -Force -ErrorAction SilentlyContinue
             }
         }
+        if (-not `$stopped) {
+            `$legacyPid = Find-LegacyNodePidByWallet
+            if (`$null -ne `$legacyPid) {
+                Stop-Process -Id `$legacyPid -Force -ErrorAction SilentlyContinue
+                for (`$i = 0; `$i -lt 20; `$i++) {
+                    if (-not (Get-Process -Id `$legacyPid -ErrorAction SilentlyContinue)) { break }
+                    Start-Sleep -Milliseconds 150
+                }
+                `$trackedPid = `$legacyPid
+                `$stopped = `$true
+            }
+        }
         `$st = Get-ServiceStatus
         if (`$stopped) {
             Write-Result -StatusObj `$st -Message "[OK] Nodo detenido correctamente (PID=`$trackedPid)."
         } else {
-            Write-Result -StatusObj `$st -Message '[INFO] No se encontro un proceso de nodo activo controlado por node.pid.'
+            Write-Result -StatusObj `$st -Message '[INFO] No se encontro un proceso de nodo activo controlado por node.pid ni por wallet.json local.'
         }
     }
     'status' {
@@ -681,7 +715,7 @@ switch (`$NormAction) {
     Write-Host "  Node.js usado     : $nodeVersionDisplay ($NodeExe)"
     $mineDesc = if ($EffectiveAutoMine) { 'ACTIVO (2 tokens cada 20 min, auto-reconexion)' } else { 'DESACTIVADO (-NoAutoMine)' }
     Write-Host "  Auto-minado       : $mineDesc"
-    Write-Host "  Directorio web    : $apiUrl/"
+    Write-Host "  Directorio web    : $apiUrl/ (solo en tu PC, NO expuesto a Internet)"
     Write-Host ''
     Write-Host '  Comandos listos para usar:' -ForegroundColor Yellow
     Write-Host '    chain-menu     -> Abre el menu interactivo (1/2/3/4/5/0)'
@@ -707,7 +741,8 @@ switch (`$NormAction) {
 
 if (-not $NoStart) {
     Write-Host ''
-    Write-Host '[INFO] Iniciando nodo en segundo plano...' -ForegroundColor Cyan
+    Write-Host '[INFO] Reiniciando nodo en segundo plano con la version actualizada...' -ForegroundColor Cyan
+    & (Join-Path $BinDir 'service-ctl.ps1') stop
     & (Join-Path $BinDir 'service-ctl.ps1') start
     if (-not $NoMenu) {
         Write-Host ''
