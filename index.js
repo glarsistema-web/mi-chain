@@ -1,0 +1,2457 @@
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const readline = require('readline');
+const { execFileSync } = require('child_process');
+
+const { Wallet, deriveNodeId } = require('./wallet');
+const {
+  DistributedStorage,
+  DEFAULT_CHUNK_SIZE,
+  generateEncryptionKey,
+  sanitizeFileName,
+  assertNoSymlinkPath,
+} = require('./storage');
+const {
+  Blockchain,
+  TX_TYPES,
+  DEFAULT_DIFFICULTY,
+  DEFAULT_MAX_BLOCK_SIZE,
+  isValidVirtualName,
+} = require('./blockchain');
+const { P2PNode } = require('./p2p');
+
+const MAX_API_BODY_BYTES = 1 * 1024 * 1024;
+const HASH64_RE = /^[a-f0-9]{64}$/;
+const DEFAULT_MINE_INTERVAL_MS = 3000;
+const MIN_MINE_INTERVAL_MS = 100;
+const DEFAULT_RECONNECT_INTERVAL_MS = 10000;
+const MIN_RECONNECT_INTERVAL_MS = 500;
+const MAX_RECONNECT_BACKOFF_MS = 60000;
+
+const POSITIONAL_MODES = Object.freeze({
+  privada: 'privada',
+  publica: 'publica',
+  minar: 'minar',
+  menu: 'menu',
+  nodo: 'node',
+  demo: 'demo',
+});
+
+const VIEWER_SECURITY_HEADERS = Object.freeze({
+  'Content-Security-Policy':
+    "default-src 'none'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; img-src data:; style-src 'unsafe-inline'; sandbox",
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Cache-Control': 'no-store',
+});
+
+function parseArgs(argv) {
+  const flags = {};
+  const positional = [];
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (!token.startsWith('--')) {
+      positional.push(token);
+      continue;
+    }
+    const eqIdx = token.indexOf('=');
+    if (eqIdx !== -1) {
+      const key = token.slice(2, eqIdx);
+      const val = token.slice(eqIdx + 1);
+      flags[key] = val;
+      continue;
+    }
+    const key = token.slice(2);
+    const next = argv[i + 1];
+    if (next === undefined || next.startsWith('--')) {
+      flags[key] = 'true';
+    } else {
+      flags[key] = next;
+      i += 1;
+    }
+  }
+  return { flags, positional };
+}
+
+function parseBoolean(value, defaultValue) {
+  if (value === undefined || value === null || value === '') return defaultValue;
+  const norm = String(value).trim().toLowerCase();
+  if (norm === 'true' || norm === '1' || norm === 'yes') return true;
+  if (norm === 'false' || norm === '0' || norm === 'no') return false;
+  return defaultValue;
+}
+
+function parseInteger(value, defaultValue, name) {
+  if (value === undefined || value === null || value === '') return defaultValue;
+  const n = Number(value);
+  if (!Number.isInteger(n)) {
+    throw new Error(`Invalid integer for ${name}: ${value}`);
+  }
+  return n;
+}
+
+function buildConfig(argv = process.argv.slice(2), env = process.env) {
+  const { flags, positional } = parseArgs(argv);
+  const pick = (flagName, envName) => (flags[flagName] !== undefined ? flags[flagName] : env[envName]);
+
+  const firstPos = positional[0] ? String(positional[0]).toLowerCase() : null;
+  const posMode = firstPos && POSITIONAL_MODES[firstPos] ? POSITIONAL_MODES[firstPos] : null;
+
+  const port = parseInteger(pick('port', 'PORT'), 3001, 'port');
+  const host = String(pick('host', 'HOST') || '127.0.0.1');
+  const apiPortRaw = pick('api-port', 'API_PORT');
+  const defaultApiPort = port === 0 ? 0 : port + 1000;
+  const apiPort = apiPortRaw === undefined || apiPortRaw === ''
+    ? defaultApiPort
+    : parseInteger(apiPortRaw, defaultApiPort, 'api-port');
+
+  const apiHost = String(pick('api-host', 'API_HOST') || '127.0.0.1').trim();
+  if (apiHost !== '127.0.0.1') {
+    throw new Error(`Control API/viewer host must be strictly 127.0.0.1 (got "${apiHost}")`);
+  }
+
+  const peersRaw = String(pick('peers', 'PEERS') || '');
+  const peers = peersRaw
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  const dataDirRaw = pick('data-dir', 'DATA_DIR');
+  const dataDir = dataDirRaw ? path.resolve(dataDirRaw) : path.resolve(process.cwd(), 'data', `node-${port}`);
+  const difficulty = parseInteger(pick('difficulty', 'DIFFICULTY'), DEFAULT_DIFFICULTY, 'difficulty');
+  const chunkSize = parseInteger(pick('chunk-size', 'CHUNK_SIZE'), DEFAULT_CHUNK_SIZE, 'chunk-size');
+  const maxBlockSize = parseInteger(pick('max-block-size', 'MAX_BLOCK_SIZE'), DEFAULT_MAX_BLOCK_SIZE, 'max-block-size');
+  const mode = String(flags.mode !== undefined ? flags.mode : (posMode || env.MODE || 'node')).toLowerCase();
+  const networkId = String(pick('network-id', 'NETWORK_ID') || 'local-ipv4-testnet');
+
+  const localMode = parseBoolean(pick('local', 'LOCAL_MODE'), false);
+  const regionRaw = pick('region', 'REGION');
+  const region = regionRaw ? String(regionRaw).trim() : null;
+  const latencyMs = parseInteger(pick('latency-ms', 'LATENCY_MS'), 0, 'latency-ms');
+  const autoConnectDiscovered = flags['no-auto-connect'] !== undefined
+    ? false
+    : parseBoolean(pick('auto-connect', 'AUTO_CONNECT'), true);
+  const pingIntervalMs = parseInteger(pick('ping-interval-ms', 'PING_INTERVAL_MS'), 5000, 'ping-interval-ms');
+
+  const mineLoop = parseBoolean(pick('mine-loop', 'MINE_LOOP'), false);
+  const mineIntervalRaw = flags['interval-ms'] !== undefined
+    ? flags['interval-ms']
+    : pick('mine-interval-ms', 'MINE_INTERVAL_MS');
+  const mineIntervalMs = Math.max(
+    MIN_MINE_INTERVAL_MS,
+    parseInteger(mineIntervalRaw, DEFAULT_MINE_INTERVAL_MS, 'mine-interval-ms')
+  );
+
+  const reconnectRaw = pick('reconnect-interval-ms', 'RECONNECT_INTERVAL_MS');
+  const parsedReconnect = parseInteger(reconnectRaw, DEFAULT_RECONNECT_INTERVAL_MS, 'reconnect-interval-ms');
+  const reconnectIntervalMs = parsedReconnect <= 0 ? 0 : Math.max(MIN_RECONNECT_INTERVAL_MS, parsedReconnect);
+  const serviceCmd = flags['service-cmd'] || env.SERVICE_CMD || null;
+
+  const api = String(flags.api || env.API || `http://127.0.0.1:${apiPort > 0 ? apiPort : 4001}`);
+  const file = flags.file || null;
+  const posName = posMode === 'publica' && positional[1] ? positional[1] : null;
+  const name = flags.name || posName || null;
+  const key = flags.key || null;
+  const out = flags.out || null;
+  const to = flags.to || null;
+  const amount = flags.amount !== undefined ? Number(flags.amount) : null;
+  const contentHash = flags['content-hash'] || null;
+  const autoMine = flags['no-auto-mine'] !== undefined ? false : parseBoolean(flags['auto-mine'], true);
+  const timeoutMs = parseInteger(flags.timeout, 15000, 'timeout');
+
+  const jsonOutput = parseBoolean(flags.json, false);
+  const statusOnly = parseBoolean(flags['status-only'], false);
+  const stopMining = parseBoolean(flags.stop, false);
+  const standalone = parseBoolean(flags.standalone, false);
+  const once = parseBoolean(flags.once, false);
+  const stopOnExit = parseBoolean(flags['stop-on-exit'], false);
+
+  return {
+    port,
+    host,
+    apiPort,
+    apiHost,
+    peers,
+    dataDir,
+    difficulty,
+    chunkSize,
+    maxBlockSize,
+    mode,
+    networkId,
+    localMode,
+    region,
+    latencyMs,
+    autoConnectDiscovered,
+    pingIntervalMs,
+    mineLoop,
+    mineIntervalMs,
+    reconnectIntervalMs,
+    serviceCmd,
+    api,
+    file,
+    name,
+    key,
+    out,
+    to,
+    amount,
+    contentHash,
+    autoMine,
+    timeoutMs,
+    jsonOutput,
+    statusOnly,
+    stopMining,
+    standalone,
+    once,
+    stopOnExit,
+  };
+}
+
+function ensureSafeDataDir(dataDir) {
+  let exists = false;
+  try {
+    fs.lstatSync(dataDir);
+    exists = true;
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  if (exists) {
+    assertNoSymlinkPath(dataDir);
+  }
+  fs.mkdirSync(dataDir, { recursive: true });
+  assertNoSymlinkPath(dataDir);
+  return fs.realpathSync(dataDir);
+}
+
+function loadOrCreateWallet(dataDir) {
+  const realDir = ensureSafeDataDir(dataDir);
+  const walletPath = path.join(realDir, 'wallet.json');
+  assertNoSymlinkPath(walletPath, realDir);
+  if (fs.existsSync(walletPath)) {
+    return Wallet.loadFromFile(walletPath);
+  }
+  const wallet = Wallet.generate();
+  assertNoSymlinkPath(walletPath, realDir);
+  wallet.saveToFile(walletPath);
+  return wallet;
+}
+
+function loadOrCreateBlockchain(config, dataDir, logger = console) {
+  const realDir = ensureSafeDataDir(dataDir);
+  const chainPath = path.join(realDir, 'chain.json');
+  assertNoSymlinkPath(chainPath, realDir);
+
+  const fresh = new Blockchain({
+    difficulty: config.difficulty,
+    maxBlockSize: config.maxBlockSize,
+  });
+
+  if (!fs.existsSync(chainPath)) {
+    return fresh;
+  }
+
+  try {
+    assertNoSymlinkPath(chainPath, realDir);
+    const raw = fs.readFileSync(chainPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    const loaded = Blockchain.fromJSON(parsed, {
+      difficulty: config.difficulty,
+      maxBlockSize: config.maxBlockSize,
+      validate: true,
+    });
+    if (!loaded.chain[0] || loaded.chain[0].hash !== fresh.chain[0].hash) {
+      throw new Error('Genesis hash mismatch with current configuration');
+    }
+    return loaded;
+  } catch (err) {
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(`[CHAIN] chain.json invalido o incompatible (${err.message}); iniciando cadena nueva.`);
+    }
+    return fresh;
+  }
+}
+
+function saveBlockchain(dataDir, blockchain) {
+  const realDir = ensureSafeDataDir(dataDir);
+  const chainPath = path.join(realDir, 'chain.json');
+  assertNoSymlinkPath(chainPath, realDir);
+  fs.writeFileSync(chainPath, JSON.stringify(blockchain.toJSON()), 'utf8');
+  return chainPath;
+}
+
+function loadProfileKeys(dataDir) {
+  const realDir = ensureSafeDataDir(dataDir);
+  const keysPath = path.join(realDir, 'profile-keys.json');
+  assertNoSymlinkPath(keysPath, realDir);
+  if (!fs.existsSync(keysPath)) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(keysPath, 'utf8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const safe = {};
+    for (const [domain, hexKey] of Object.entries(parsed)) {
+      if (isValidVirtualName(domain) && typeof hexKey === 'string' && HASH64_RE.test(hexKey.toLowerCase())) {
+        safe[domain.trim().toLowerCase()] = hexKey.toLowerCase();
+      }
+    }
+    return safe;
+  } catch (_err) {
+    return {};
+  }
+}
+
+function saveProfileKey(dataDir, domain, encryptionKeyHex) {
+  const normalizedDomain = String(domain || '').trim().toLowerCase();
+  if (!isValidVirtualName(normalizedDomain)) {
+    throw new Error(`Invalid virtual domain: ${domain}`);
+  }
+  const normalizedKey = String(encryptionKeyHex || '').trim().toLowerCase();
+  if (!HASH64_RE.test(normalizedKey)) {
+    throw new Error('encryptionKey must be a 64-character hex string');
+  }
+  const realDir = ensureSafeDataDir(dataDir);
+  const keysPath = path.join(realDir, 'profile-keys.json');
+  assertNoSymlinkPath(keysPath, realDir);
+  const current = loadProfileKeys(realDir);
+  current[normalizedDomain] = normalizedKey;
+  assertNoSymlinkPath(keysPath, realDir);
+  fs.writeFileSync(keysPath, JSON.stringify(current, null, 2), { encoding: 'utf8', mode: 0o600 });
+  return keysPath;
+}
+
+function getNextNonce(blockchain, address) {
+  let maxNonce = -1;
+  let count = 0;
+  for (const block of blockchain.chain) {
+    for (const tx of block.transactions || []) {
+      if (tx.from === address && tx.type !== TX_TYPES.REWARD) {
+        count += 1;
+        if (Number.isInteger(tx.nonce) && tx.nonce > maxNonce) {
+          maxNonce = tx.nonce;
+        }
+      }
+    }
+  }
+  for (const tx of blockchain.pendingTransactions || []) {
+    if (tx.from === address && tx.type !== TX_TYPES.REWARD) {
+      count += 1;
+      if (Number.isInteger(tx.nonce) && tx.nonce > maxNonce) {
+        maxNonce = tx.nonce;
+      }
+    }
+  }
+  return Math.max(count, maxNonce + 1);
+}
+
+function parseOptionalEncryptionKey(hexStr) {
+  if (hexStr === undefined || hexStr === null || hexStr === '') {
+    return generateEncryptionKey();
+  }
+  const normalized = String(hexStr).trim().toLowerCase();
+  if (!HASH64_RE.test(normalized)) {
+    throw new Error('encryptionKeyHex must be a 64-character hexadecimal string (32 bytes)');
+  }
+  return Buffer.from(normalized, 'hex');
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload, null, 2);
+  res.writeHead(statusCode, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body, 'utf8'),
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function mapSafeContentType(fileName) {
+  const safeName = sanitizeFileName(fileName || 'file.bin');
+  const ext = path.extname(safeName).toLowerCase();
+  if (ext === '.html' || ext === '.htm') {
+    return { contentType: 'text/html; charset=utf-8', safeName, attachment: false };
+  }
+  if (ext === '.txt' || ext === '.md' || ext === '.log' || ext === '.svg') {
+    return { contentType: 'text/plain; charset=utf-8', safeName, attachment: false };
+  }
+  if (ext === '.json') {
+    return { contentType: 'application/json; charset=utf-8', safeName, attachment: false };
+  }
+  if (ext === '.css') {
+    return { contentType: 'text/css; charset=utf-8', safeName, attachment: false };
+  }
+  return { contentType: 'application/octet-stream', safeName, attachment: true };
+}
+
+function readJsonBody(req, maxBytes = MAX_API_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    let aborted = false;
+
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        aborted = true;
+        const err = new Error(`Request body exceeds limit (${maxBytes} bytes)`);
+        err.statusCode = 413;
+        reject(err);
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (aborted) return;
+      if (chunks.length === 0) {
+        resolve({});
+        return;
+      }
+      const raw = Buffer.concat(chunks).toString('utf8').trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          const err = new Error('JSON body must be an object');
+          err.statusCode = 400;
+          reject(err);
+          return;
+        }
+        resolve(parsed);
+      } catch (_err) {
+        const err = new Error('Invalid JSON request body');
+        err.statusCode = 400;
+        reject(err);
+      }
+    });
+
+    req.on('error', (err) => {
+      if (!aborted) reject(err);
+    });
+  });
+}
+
+function summarizeBlock(block, minerBalance) {
+  const txCount = Array.isArray(block.transactions) ? block.transactions.length : 0;
+  return {
+    index: block.index,
+    hash: block.hash,
+    previousHash: block.previousHash,
+    merkleRoot: block.merkleRoot,
+    difficulty: block.difficulty,
+    nonce: block.nonce,
+    timestamp: block.timestamp,
+    txCount,
+    blockSizeBytes: typeof block.getSizeBytes === 'function' ? block.getSizeBytes() : null,
+    minerBalance,
+  };
+}
+
+function ensureBalanceForFee({ blockchain, wallet, p2p, requiredAmount, autoMine, saveChain = null }) {
+  const minedBlocks = [];
+  if (blockchain.getBalance(wallet.address) >= requiredAmount) {
+    return minedBlocks;
+  }
+  if (!autoMine) {
+    const err = new Error(
+      `Insufficient balance (${blockchain.getBalance(wallet.address)} < ${requiredAmount}). Call POST /mine first.`
+    );
+    err.statusCode = 400;
+    throw err;
+  }
+  const reward = Math.max(1, blockchain.miningReward);
+  const maxAttempts = Math.max(100, Math.ceil((requiredAmount - blockchain.getBalance(wallet.address)) / reward) + 10);
+  let attempts = 0;
+  while (blockchain.getBalance(wallet.address) < requiredAmount && attempts < maxAttempts) {
+    const rewardBlock = blockchain.minePendingTransactions(wallet.address);
+    p2p.broadcastBlock(rewardBlock);
+    if (typeof saveChain === 'function') saveChain();
+    minedBlocks.push(rewardBlock);
+    attempts += 1;
+  }
+  if (blockchain.getBalance(wallet.address) < requiredAmount) {
+    const err = new Error(`Unable to accumulate sufficient balance (${requiredAmount}) after mining ${attempts} blocks`);
+    err.statusCode = 400;
+    throw err;
+  }
+  return minedBlocks;
+}
+
+function broadcastStoredContent(p2p, storage, contentHash, manifest) {
+  // Always broadcast manifest BEFORE chunks so receiving nodes know manifest membership
+  p2p.broadcastManifest(contentHash, manifest);
+  const seenChunks = new Set();
+  for (const chunkInfo of manifest.chunks || []) {
+    if (seenChunks.has(chunkInfo.hash)) continue;
+    seenChunks.add(chunkInfo.hash);
+    const buf = storage.getChunk(chunkInfo.hash);
+    if (buf) {
+      p2p.broadcastChunk(chunkInfo.hash, buf);
+    }
+  }
+}
+
+function createMiningController({ config, wallet, blockchain, p2p, saveChain, logger = console }) {
+  let shuttingDown = false;
+  let sleepTimer = null;
+  let loopPromise = null;
+
+  const state = {
+    active: false,
+    miningNow: false,
+    intervalMs: Math.max(MIN_MINE_INTERVAL_MS, config.mineIntervalMs || DEFAULT_MINE_INTERVAL_MS),
+    startedAt: null,
+    blocksMined: 0,
+    totalRewards: 0,
+    totalHashes: 0,
+    lastBlockIndex: null,
+    lastBlockHash: null,
+    lastDurationMs: null,
+    lastHashrateHps: 0,
+    lastError: null,
+  };
+
+  function getStatus() {
+    return {
+      ...state,
+      walletAddress: wallet.address,
+      balance: blockchain.getBalance(wallet.address),
+      chainHeight: blockchain.getLatestBlock().index,
+      difficulty: blockchain.difficulty,
+      pendingTransactions: blockchain.pendingTransactions.length,
+      peerCount: p2p.getPeers().length,
+      isChainValid: blockchain.isChainValid(),
+    };
+  }
+
+  function clearSleep() {
+    if (sleepTimer) {
+      clearTimeout(sleepTimer);
+      sleepTimer = null;
+    }
+  }
+
+  function sleepMs(ms) {
+    return new Promise((resolve) => {
+      if (!state.active || shuttingDown) {
+        resolve();
+        return;
+      }
+      sleepTimer = setTimeout(() => {
+        sleepTimer = null;
+        resolve();
+      }, ms);
+      sleepTimer.unref();
+    });
+  }
+
+  async function runLoop() {
+    while (state.active && !shuttingDown) {
+      state.miningNow = true;
+      try {
+        const res = await blockchain.minePendingTransactionsAsync(wallet.address, {
+          yieldEvery: 2000,
+          shouldStop: () => !state.active || shuttingDown,
+        });
+        state.miningNow = false;
+        state.totalHashes += res.hashesTried || 0;
+
+        if (res.cancelled || !state.active || shuttingDown) {
+          break;
+        }
+        if (res.staleTip) {
+          await sleepMs(50);
+          continue;
+        }
+        if (res.mined && res.block) {
+          const rewardTx = res.block.transactions.find(
+            (t) => t.type === TX_TYPES.REWARD && t.to === wallet.address
+          );
+          const rewardAmt = rewardTx ? rewardTx.amount : 0;
+          state.blocksMined += 1;
+          state.totalRewards += rewardAmt;
+          state.lastBlockIndex = res.block.index;
+          state.lastBlockHash = res.block.hash;
+          state.lastDurationMs = res.durationMs;
+          state.lastHashrateHps = res.durationMs > 0
+            ? Math.round((res.hashesTried || 0) / (res.durationMs / 1000))
+            : 0;
+          state.lastError = null;
+
+          p2p.broadcastBlock(res.block);
+          saveChain();
+
+          if (logger && typeof logger.log === 'function') {
+            logger.log(
+              `[MINER] Bloque #${res.block.index} minado | +${rewardAmt} | ${state.lastHashrateHps} H/s | saldo=${blockchain.getBalance(wallet.address)}`
+            );
+          }
+        }
+      } catch (err) {
+        state.miningNow = false;
+        state.lastError = err && err.message ? err.message : 'Mining error';
+        if (logger && typeof logger.warn === 'function') {
+          logger.warn(`[MINER] Error en ciclo de minado: ${state.lastError}`);
+        }
+      }
+
+      if (state.active && !shuttingDown) {
+        await sleepMs(state.intervalMs);
+      }
+    }
+    state.miningNow = false;
+  }
+
+  function start(intervalMsOverride = undefined) {
+    if (intervalMsOverride !== undefined && intervalMsOverride !== null) {
+      const parsed = Number(intervalMsOverride);
+      if (!Number.isInteger(parsed) || parsed < MIN_MINE_INTERVAL_MS) {
+        const err = new Error(`intervalMs must be an integer >= ${MIN_MINE_INTERVAL_MS}`);
+        err.statusCode = 400;
+        throw err;
+      }
+      state.intervalMs = parsed;
+    }
+    if (shuttingDown) {
+      return getStatus();
+    }
+    if (!state.active) {
+      state.active = true;
+      state.startedAt = Date.now();
+      state.lastError = null;
+      loopPromise = runLoop().finally(() => {
+        loopPromise = null;
+      });
+    }
+    return getStatus();
+  }
+
+  function stop() {
+    state.active = false;
+    clearSleep();
+    return getStatus();
+  }
+
+  async function shutdown() {
+    shuttingDown = true;
+    state.active = false;
+    clearSleep();
+    if (loopPromise) {
+      await Promise.race([
+        loopPromise,
+        new Promise((r) => {
+          const t = setTimeout(r, 1500);
+          t.unref();
+        }),
+      ]);
+    }
+  }
+
+  return { start, stop, shutdown, getStatus };
+}
+
+function createNodeRuntime(config, { logger = console } = {}) {
+  const wallet = loadOrCreateWallet(config.dataDir);
+  const storage = new DistributedStorage({
+    storageDir: path.join(config.dataDir, 'storage'),
+    chunkSize: config.chunkSize,
+  });
+  const blockchain = loadOrCreateBlockchain(config, config.dataDir, logger);
+  const saveChain = () => saveBlockchain(config.dataDir, blockchain);
+
+  const p2p = new P2PNode({
+    host: config.host,
+    port: config.port,
+    wallet,
+    networkId: config.networkId,
+    blockchain,
+    storage,
+    logger,
+    localMode: Boolean(config.localMode),
+    region: config.region || null,
+    simulatedLatencyMs: config.latencyMs || 0,
+    autoConnectDiscovered: config.autoConnectDiscovered !== undefined ? Boolean(config.autoConnectDiscovered) : true,
+    pingIntervalMs: config.pingIntervalMs || 5000,
+  });
+
+  p2p.on('block:received', () => {
+    try {
+      saveChain();
+    } catch (_err) {
+      // Keep node running if persistence temporarily fails
+    }
+  });
+  p2p.on('chain:replaced', () => {
+    try {
+      saveChain();
+    } catch (_err) {
+      // Keep node running if persistence temporarily fails
+    }
+  });
+
+  const miningController = createMiningController({
+    config,
+    wallet,
+    blockchain,
+    p2p,
+    saveChain,
+    logger,
+  });
+
+  return { wallet, storage, blockchain, p2p, miningController, saveChain };
+}
+
+function createApiServer({ config, wallet, storage, blockchain, p2p, miningController = null, saveChain = null }) {
+  const persistChain = typeof saveChain === 'function'
+    ? saveChain
+    : () => saveBlockchain(config.dataDir, blockchain);
+
+  const server = http.createServer(async (req, res) => {
+    let isViewerRoute = false;
+    try {
+      const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${config.apiPort || 80}`);
+      const pathname = reqUrl.pathname;
+      const method = (req.method || 'GET').toUpperCase();
+
+      if (method === 'GET' && pathname.startsWith('/ver/')) {
+        isViewerRoute = true;
+        const rawName = decodeURIComponent(pathname.slice('/ver/'.length));
+        if (!isValidVirtualName(rawName)) {
+          sendJson(res, 400, { error: 'Invalid virtual domain name' }, VIEWER_SECURITY_HEADERS);
+          return;
+        }
+        const record = blockchain.resolveName(rawName);
+        if (!record) {
+          sendJson(res, 404, { error: 'Virtual domain not found' }, VIEWER_SECURITY_HEADERS);
+          return;
+        }
+        const keyHex = String(reqUrl.searchParams.get('key') || '').trim().toLowerCase();
+        if (!HASH64_RE.test(keyHex)) {
+          sendJson(res, 400, { error: 'Query parameter "key" must be a 64-character hex string' }, VIEWER_SECURITY_HEADERS);
+          return;
+        }
+
+        const needsSync =
+          !storage.hasManifest(record.contentHash) ||
+          !storage.verifyManifestAndChunks(record.contentHash).valid;
+        if (needsSync) {
+          try {
+            await p2p.syncContent(record.contentHash, { timeoutMs: 15000 });
+          } catch (syncErr) {
+            sendJson(res, 504, { error: syncErr.message }, VIEWER_SECURITY_HEADERS);
+            return;
+          }
+        }
+
+        const rec = storage.reconstructFile(record.contentHash, keyHex, null);
+        const { contentType, safeName, attachment } = mapSafeContentType(rec.fileName);
+        const headers = {
+          ...VIEWER_SECURITY_HEADERS,
+          'Content-Type': contentType,
+          'Content-Length': rec.buffer.length,
+          'X-Chain-Domain': record.name,
+          'X-Content-Hash': record.contentHash,
+        };
+        if (attachment) {
+          headers['Content-Disposition'] = `attachment; filename="${safeName}"`;
+        }
+        res.writeHead(200, headers);
+        res.end(rec.buffer);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/status') {
+        const p2pStats = p2p.getStats();
+        sendJson(res, 200, {
+          nodeId: p2p.nodeId,
+          publicKey: p2p.publicKey,
+          walletAddress: wallet.address,
+          balance: blockchain.getBalance(wallet.address),
+          region: p2p.region,
+          localMode: p2p.localMode,
+          knownPeerCount: p2pStats.knownPeerCount,
+          p2pPort: p2p.port,
+          apiPort: config.apiPort,
+          chainHeight: blockchain.getLatestBlock().index,
+          isChainValid: blockchain.isChainValid(),
+          difficulty: blockchain.difficulty,
+          pendingTransactions: blockchain.pendingTransactions.length,
+          miningActive: miningController ? miningController.getStatus().active : false,
+          peers: p2p.getPeers(),
+          storage: storage.getStats(),
+          p2pStats,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/mining/status') {
+        if (!miningController) {
+          sendJson(res, 200, {
+            active: false,
+            miningNow: false,
+            walletAddress: wallet.address,
+            balance: blockchain.getBalance(wallet.address),
+            chainHeight: blockchain.getLatestBlock().index,
+            difficulty: blockchain.difficulty,
+            pendingTransactions: blockchain.pendingTransactions.length,
+            peerCount: p2p.getPeers().length,
+            isChainValid: blockchain.isChainValid(),
+          });
+          return;
+        }
+        sendJson(res, 200, miningController.getStatus());
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/mining/start') {
+        if (!miningController) {
+          sendJson(res, 400, { error: 'Mining controller not enabled on this runtime' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const status = miningController.start(body.intervalMs);
+        sendJson(res, 200, status);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/mining/stop') {
+        if (!miningController) {
+          sendJson(res, 400, { error: 'Mining controller not enabled on this runtime' });
+          return;
+        }
+        const status = miningController.stop();
+        sendJson(res, 200, status);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/peers') {
+        const peersByLatency = p2p.getPeersByLatency().map((p) => ({
+          nodeId: p.nodeId,
+          publicKey: p.publicKey,
+          region: p.region,
+          rttMs: p.rttMs !== null ? Number(p.rttMs.toFixed(3)) : null,
+          lastRttMs: p.lastRttMs !== null ? Number(p.lastRttMs.toFixed(3)) : null,
+          minRttMs: p.minRttMs !== null ? Number(p.minRttMs.toFixed(3)) : null,
+          pingCount: p.pingCount,
+          chainHeight: p.remoteChainHeight,
+          handshaked: p.handshaked,
+          direction: p.isClient ? 'outbound' : 'inbound',
+        }));
+        sendJson(res, 200, {
+          peers: p2p.getPeers(),
+          knownPeers: p2p.getKnownPeers(),
+          peersByLatency,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/chain') {
+        const chainJson = blockchain.chain.map((b) => (typeof b.toJSON === 'function' ? b.toJSON() : b));
+        sendJson(res, 200, {
+          length: chainJson.length,
+          chainHeight: chainJson.length - 1,
+          isChainValid: blockchain.isChainValid(),
+          chain: chainJson,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/names') {
+        sendJson(res, 200, blockchain.getNameRegistry());
+        return;
+      }
+
+      if (method === 'GET' && pathname.startsWith('/names/')) {
+        const rawName = decodeURIComponent(pathname.slice('/names/'.length));
+        const record = blockchain.resolveName(rawName);
+        if (!record) {
+          sendJson(res, 404, { error: `Virtual domain not found: ${rawName}` });
+          return;
+        }
+        sendJson(res, 200, record);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/mine') {
+        const block = blockchain.minePendingTransactions(wallet.address);
+        p2p.broadcastBlock(block);
+        persistChain();
+        sendJson(res, 200, summarizeBlock(block, blockchain.getBalance(wallet.address)));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/transfer') {
+        const body = await readJsonBody(req);
+        const to = body.to;
+        const amount = Number(body.amount);
+        const autoMine = body.autoMine !== undefined ? Boolean(body.autoMine) : true;
+
+        if (!to || typeof to !== 'string') {
+          sendJson(res, 400, { error: 'Field "to" (40-hex wallet address) is required' });
+          return;
+        }
+        if (!Number.isFinite(amount) || amount <= 0) {
+          sendJson(res, 400, { error: 'Field "amount" must be a positive finite number' });
+          return;
+        }
+
+        const tx = blockchain.createTransaction(
+          {
+            type: TX_TYPES.TRANSFER,
+            from: wallet.address,
+            to: to.trim().toLowerCase(),
+            amount,
+            nonce: getNextNonce(blockchain, wallet.address),
+          },
+          wallet
+        );
+
+        const required = amount + tx.fee;
+        const balance = blockchain.getBalance(wallet.address);
+        if (balance < required) {
+          sendJson(res, 400, {
+            error: `Insufficient balance (${balance}) for transfer amount (${amount}) + fee (${tx.fee}) = ${required}`,
+            hint: 'Execute POST /mine first to earn mining rewards into this node wallet.',
+          });
+          return;
+        }
+
+        blockchain.addTransaction(tx);
+
+        let minedBlock = null;
+        if (autoMine) {
+          minedBlock = blockchain.minePendingTransactions(wallet.address);
+          p2p.broadcastBlock(minedBlock);
+          persistChain();
+        } else {
+          p2p.broadcastTransaction(tx);
+        }
+
+        sendJson(res, 200, {
+          txId: tx.id,
+          from: tx.from,
+          to: tx.to,
+          amount: tx.amount,
+          gas: tx.gas,
+          fee: tx.fee,
+          byteSize: tx.byteSize,
+          mined: Boolean(minedBlock),
+          blockIndex: minedBlock ? minedBlock.index : null,
+          blockHash: minedBlock ? minedBlock.hash : null,
+          balance: blockchain.getBalance(wallet.address),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/publish') {
+        const body = await readJsonBody(req);
+        const filePath = body.filePath;
+        const name = body.name;
+        const autoMine = body.autoMine !== undefined ? Boolean(body.autoMine) : true;
+
+        if (!filePath || typeof filePath !== 'string') {
+          sendJson(res, 400, { error: 'Field "filePath" is required' });
+          return;
+        }
+        if (!name || typeof name !== 'string') {
+          sendJson(res, 400, { error: 'Field "name" (virtual domain) is required' });
+          return;
+        }
+        const normalizedName = name.trim().toLowerCase();
+        if (!isValidVirtualName(normalizedName)) {
+          sendJson(res, 400, { error: `Invalid virtual domain name: ${name}` });
+          return;
+        }
+        const pendingState = blockchain.getPendingState();
+        if (pendingState.names.has(normalizedName)) {
+          sendJson(res, 400, { error: `Virtual domain '${normalizedName}' is already registered` });
+          return;
+        }
+
+        const resolvedPath = path.resolve(filePath);
+        if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+          sendJson(res, 404, { error: `File not found: ${resolvedPath}` });
+          return;
+        }
+
+        const keyBuf = parseOptionalEncryptionKey(body.encryptionKeyHex);
+        const storeResult = storage.storeFile(resolvedPath, keyBuf);
+        const { contentHash, manifest } = storeResult;
+
+        broadcastStoredContent(p2p, storage, contentHash, manifest);
+
+        const txData = {
+          fileName: manifest.fileName,
+          originalSize: manifest.originalSize,
+          encryptedSize: manifest.encryptedSize,
+          chunkCount: manifest.chunks.length,
+        };
+
+        const tx = blockchain.createTransaction(
+          {
+            type: TX_TYPES.REGISTER_NAME,
+            from: wallet.address,
+            name: normalizedName,
+            contentHash,
+            data: txData,
+            nonce: getNextNonce(blockchain, wallet.address),
+          },
+          wallet
+        );
+
+        ensureBalanceForFee({
+          blockchain,
+          wallet,
+          p2p,
+          requiredAmount: tx.fee,
+          autoMine,
+          saveChain: persistChain,
+        });
+
+        blockchain.addTransaction(tx);
+
+        let minedBlock = null;
+        if (autoMine) {
+          minedBlock = blockchain.minePendingTransactions(wallet.address);
+          p2p.broadcastBlock(minedBlock);
+          persistChain();
+        } else {
+          p2p.broadcastTransaction(tx);
+        }
+
+        sendJson(res, 200, {
+          name: tx.name,
+          contentHash,
+          encryptionKey: keyBuf.toString('hex'),
+          originalHash: manifest.originalHash,
+          originalSize: manifest.originalSize,
+          encryptedSize: manifest.encryptedSize,
+          chunkCount: manifest.chunks.length,
+          newChunks: storeResult.newChunks,
+          deduplicatedChunks: storeResult.deduplicatedChunks,
+          gas: tx.gas,
+          fee: tx.fee,
+          txId: tx.id,
+          blockIndex: minedBlock ? minedBlock.index : null,
+          blockHash: minedBlock ? minedBlock.hash : null,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/update-name') {
+        const body = await readJsonBody(req);
+        const name = body.name;
+        const autoMine = body.autoMine !== undefined ? Boolean(body.autoMine) : true;
+
+        if (!name || typeof name !== 'string') {
+          sendJson(res, 400, { error: 'Field "name" is required' });
+          return;
+        }
+        const normalizedName = name.trim().toLowerCase();
+        if (!isValidVirtualName(normalizedName)) {
+          sendJson(res, 400, { error: `Invalid virtual domain name: ${name}` });
+          return;
+        }
+        const pendingState = blockchain.getPendingState();
+        const existingRecord = pendingState.names.get(normalizedName);
+        if (!existingRecord) {
+          sendJson(res, 400, { error: `Virtual domain '${normalizedName}' is not registered` });
+          return;
+        }
+        if (existingRecord.owner !== wallet.address) {
+          sendJson(res, 400, { error: `Address '${wallet.address}' is not the owner of '${normalizedName}'` });
+          return;
+        }
+        if (!body.filePath && !body.contentHash) {
+          sendJson(res, 400, { error: 'Provide either "filePath" or "contentHash"' });
+          return;
+        }
+
+        let contentHash = body.contentHash ? String(body.contentHash).trim().toLowerCase() : null;
+        let encryptionKeyHex = null;
+        let storeResult = null;
+        let txData = null;
+
+        if (body.filePath) {
+          const resolvedPath = path.resolve(body.filePath);
+          if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+            sendJson(res, 404, { error: `File not found: ${resolvedPath}` });
+            return;
+          }
+          const keyBuf = parseOptionalEncryptionKey(body.encryptionKeyHex);
+          storeResult = storage.storeFile(resolvedPath, keyBuf);
+          contentHash = storeResult.contentHash;
+          encryptionKeyHex = keyBuf.toString('hex');
+          broadcastStoredContent(p2p, storage, contentHash, storeResult.manifest);
+          txData = {
+            fileName: storeResult.manifest.fileName,
+            originalSize: storeResult.manifest.originalSize,
+            encryptedSize: storeResult.manifest.encryptedSize,
+            chunkCount: storeResult.manifest.chunks.length,
+          };
+        } else if (!HASH64_RE.test(contentHash)) {
+          sendJson(res, 400, { error: 'Field "contentHash" must be a 64-character hex string' });
+          return;
+        }
+
+        const tx = blockchain.createTransaction(
+          {
+            type: TX_TYPES.UPDATE_NAME,
+            from: wallet.address,
+            name: normalizedName,
+            contentHash,
+            data: txData,
+            nonce: getNextNonce(blockchain, wallet.address),
+          },
+          wallet
+        );
+
+        ensureBalanceForFee({
+          blockchain,
+          wallet,
+          p2p,
+          requiredAmount: tx.fee,
+          autoMine,
+          saveChain: persistChain,
+        });
+
+        blockchain.addTransaction(tx);
+
+        let minedBlock = null;
+        if (autoMine) {
+          minedBlock = blockchain.minePendingTransactions(wallet.address);
+          p2p.broadcastBlock(minedBlock);
+          persistChain();
+        } else {
+          p2p.broadcastTransaction(tx);
+        }
+
+        const response = {
+          name: tx.name,
+          contentHash,
+          gas: tx.gas,
+          fee: tx.fee,
+          txId: tx.id,
+          blockIndex: minedBlock ? minedBlock.index : null,
+          blockHash: minedBlock ? minedBlock.hash : null,
+        };
+        if (encryptionKeyHex) {
+          response.encryptionKey = encryptionKeyHex;
+        }
+        if (storeResult) {
+          response.originalHash = storeResult.manifest.originalHash;
+          response.originalSize = storeResult.manifest.originalSize;
+          response.encryptedSize = storeResult.manifest.encryptedSize;
+          response.chunkCount = storeResult.manifest.chunks.length;
+          response.newChunks = storeResult.newChunks;
+          response.deduplicatedChunks = storeResult.deduplicatedChunks;
+        }
+        sendJson(res, 200, response);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/fetch') {
+        const body = await readJsonBody(req);
+        const { name, encryptionKey, outputPath } = body;
+        const timeoutMs = Number.isInteger(body.timeoutMs) && body.timeoutMs > 0 ? body.timeoutMs : 15000;
+
+        if (!name || typeof name !== 'string') {
+          sendJson(res, 400, { error: 'Field "name" is required' });
+          return;
+        }
+        if (!encryptionKey || typeof encryptionKey !== 'string') {
+          sendJson(res, 400, { error: 'Field "encryptionKey" (64-hex out-of-band key) is required' });
+          return;
+        }
+        if (!outputPath || typeof outputPath !== 'string') {
+          sendJson(res, 400, { error: 'Field "outputPath" is required' });
+          return;
+        }
+
+        const record = blockchain.resolveName(name);
+        if (!record) {
+          sendJson(res, 404, { error: `Virtual domain not found: ${name}` });
+          return;
+        }
+
+        const needsSync =
+          !storage.hasManifest(record.contentHash) ||
+          !storage.verifyManifestAndChunks(record.contentHash).valid;
+
+        if (needsSync) {
+          try {
+            await p2p.syncContent(record.contentHash, { timeoutMs });
+          } catch (syncErr) {
+            sendJson(res, 504, { error: syncErr.message });
+            return;
+          }
+        }
+
+        const resolvedOut = path.resolve(outputPath);
+        const reconstructed = storage.reconstructFile(record.contentHash, encryptionKey.trim(), resolvedOut);
+        sendJson(res, 200, {
+          verified: true,
+          name: record.name,
+          contentHash: record.contentHash,
+          originalHash: reconstructed.originalHash,
+          originalSize: reconstructed.originalSize,
+          fileName: reconstructed.fileName,
+          outputPath: reconstructed.outputPath,
+        });
+        return;
+      }
+
+      sendJson(res, 404, { error: `Route not found: ${method} ${pathname}` });
+    } catch (err) {
+      const code = err && Number.isInteger(err.statusCode) ? err.statusCode : 400;
+      sendJson(
+        res,
+        code,
+        { error: err && err.message ? err.message : 'Internal error' },
+        isViewerRoute ? VIEWER_SECURITY_HEADERS : {}
+      );
+    }
+  });
+
+  return server;
+}
+
+async function httpJsonRequest(baseUrl, method, routePath, bodyObj = null, timeoutMs = 10000) {
+  const target = new URL(routePath, baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`);
+  const payload = bodyObj !== null ? JSON.stringify(bodyObj) : null;
+
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port || 80,
+        path: `${target.pathname}${target.search}`,
+        method,
+        family: 4,
+        timeout: timeoutMs,
+        headers: payload
+          ? {
+              'Content-Type': 'application/json; charset=utf-8',
+              'Content-Length': Buffer.byteLength(payload, 'utf8'),
+            }
+          : {},
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let parsed;
+          try {
+            parsed = raw ? JSON.parse(raw) : {};
+          } catch (_err) {
+            parsed = { raw };
+          }
+          if (res.statusCode >= 400) {
+            const err = new Error(parsed.error || `HTTP ${res.statusCode}`);
+            err.statusCode = res.statusCode;
+            err.body = parsed;
+            reject(err);
+            return;
+          }
+          resolve(parsed);
+        });
+      }
+    );
+
+    req.on('timeout', () => {
+      req.destroy(new Error(`Request timeout (${timeoutMs}ms)`));
+    });
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function runPrivadaCommand(config) {
+  const realDir = ensureSafeDataDir(config.dataDir);
+  const wallet = loadOrCreateWallet(realDir);
+  const walletPath = path.join(realDir, 'wallet.json');
+  const nodeId = deriveNodeId(wallet.publicKey);
+
+  if (config.jsonOutput) {
+    console.log(JSON.stringify({
+      privateKey: wallet.privateKey,
+      address: wallet.address,
+      nodeId,
+      walletFile: walletPath,
+      warning: 'NO compartas tu clave privada con nadie.',
+    }, null, 2));
+    return;
+  }
+
+  console.log('\n============================================================');
+  console.log('              CLAVE PRIVADA LOCAL (SECRETA)');
+  console.log('============================================================');
+  console.log(`CLAVE PRIVADA:    ${wallet.privateKey}`);
+  console.log(`DIRECCION WALLET: ${wallet.address}`);
+  console.log(`NODE ID:          ${nodeId}`);
+  console.log(`ARCHIVO:          ${walletPath}`);
+  console.log('------------------------------------------------------------');
+  console.log('ADVERTENCIA: NO compartas esta clave privada ni wallet.json.');
+  console.log('Nunca se envia por P2P ni se expone por la API HTTP local.');
+  console.log('============================================================\n');
+}
+
+async function runPublicaCommand(config) {
+  const realDir = ensureSafeDataDir(config.dataDir);
+  const wallet = loadOrCreateWallet(realDir);
+  const nodeId = deriveNodeId(wallet.publicKey);
+  const profileKeys = loadProfileKeys(realDir);
+
+  let nodeOnline = false;
+  let apiPort = config.apiPort > 0 ? config.apiPort : 4001;
+  let namesRegistry = {};
+  let balance = null;
+  let chainHeight = null;
+
+  try {
+    const status = await httpJsonRequest(config.api, 'GET', '/status', null, 1500);
+    nodeOnline = true;
+    if (Number.isInteger(status.apiPort) && status.apiPort > 0) apiPort = status.apiPort;
+    balance = status.balance;
+    chainHeight = status.chainHeight;
+    namesRegistry = await httpJsonRequest(config.api, 'GET', '/names', null, 1500);
+  } catch (_err) {
+    try {
+      const localChain = loadOrCreateBlockchain(config, realDir, { warn() {} });
+      namesRegistry = localChain.getNameRegistry();
+      balance = localChain.getBalance(wallet.address);
+      chainHeight = localChain.getLatestBlock().index;
+    } catch (_err2) {
+      namesRegistry = {};
+    }
+  }
+
+  let registeredResult = null;
+  if (config.name) {
+    const normalizedName = String(config.name).trim().toLowerCase();
+    if (!isValidVirtualName(normalizedName)) {
+      throw new Error(`Nombre de dominio virtual invalido: ${config.name}`);
+    }
+    if (!nodeOnline) {
+      throw new Error(
+        `El nodo local (${config.api}) no esta en ejecucion. Inicia primero el nodo con: chain-nodo (o "node index.js nodo").`
+      );
+    }
+
+    const existing = namesRegistry[normalizedName];
+    if (existing && existing.owner !== wallet.address) {
+      throw new Error(`El dominio '${normalizedName}' ya pertenece a otra wallet (${existing.owner}).`);
+    }
+
+    const profileObj = {
+      type: 'chain-profile',
+      domain: normalizedName,
+      owner: wallet.address,
+      publicKey: wallet.publicKey,
+      nodeId,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const tempSubdir = fs.mkdtempSync(path.join(os.tmpdir(), 'chain-profile-'));
+    const safeProfileFile = sanitizeFileName(`${normalizedName}.json`);
+    const tempProfilePath = path.join(tempSubdir, safeProfileFile);
+    try {
+      fs.writeFileSync(tempProfilePath, JSON.stringify(profileObj, null, 2), 'utf8');
+      const existingKey = profileKeys[normalizedName] || undefined;
+      if (existing) {
+        registeredResult = await httpJsonRequest(config.api, 'POST', '/update-name', {
+          name: normalizedName,
+          filePath: tempProfilePath,
+          encryptionKeyHex: existingKey,
+          autoMine: true,
+        }, 60000);
+      } else {
+        registeredResult = await httpJsonRequest(config.api, 'POST', '/publish', {
+          name: normalizedName,
+          filePath: tempProfilePath,
+          encryptionKeyHex: existingKey,
+          autoMine: true,
+        }, 60000);
+      }
+    } finally {
+      fs.rmSync(tempSubdir, { recursive: true, force: true });
+    }
+
+    if (registeredResult && registeredResult.encryptionKey) {
+      saveProfileKey(realDir, normalizedName, registeredResult.encryptionKey);
+      profileKeys[normalizedName] = registeredResult.encryptionKey.toLowerCase();
+    }
+    namesRegistry = await httpJsonRequest(config.api, 'GET', '/names', null, 3000);
+    const updatedStatus = await httpJsonRequest(config.api, 'GET', '/status', null, 3000);
+    balance = updatedStatus.balance;
+    chainHeight = updatedStatus.chainHeight;
+  }
+
+  const ownedDomains = [];
+  for (const [domain, rec] of Object.entries(namesRegistry)) {
+    if (rec && rec.owner === wallet.address) {
+      const k = profileKeys[domain] || null;
+      ownedDomains.push({
+        name: domain,
+        contentHash: rec.contentHash,
+        blockIndex: rec.blockIndex,
+        localUrl: k ? `http://127.0.0.1:${apiPort}/ver/${domain}?key=${k}` : null,
+      });
+    }
+  }
+
+  if (config.jsonOutput) {
+    console.log(JSON.stringify({
+      publicKey: wallet.publicKey,
+      address: wallet.address,
+      nodeId,
+      nodeOnline,
+      balance,
+      chainHeight,
+      ownedDomains,
+      registered: registeredResult,
+    }, null, 2));
+    return;
+  }
+
+  console.log('\n============================================================');
+  console.log('              IDENTIDAD PUBLICA Y ENLACES .CHAIN');
+  console.log('============================================================');
+  console.log(`CLAVE PUBLICA:    ${wallet.publicKey}`);
+  console.log(`DIRECCION WALLET: ${wallet.address}`);
+  console.log(`NODE ID:          ${nodeId}`);
+  console.log(`NODO LOCAL:       ${nodeOnline ? `EN LINEA (${config.api})` : 'APAGADO (lectura local)'}`);
+  if (balance !== null) {
+    console.log(`SALDO / ALTURA:   ${balance} tokens | bloque #${chainHeight}`);
+  }
+  console.log('------------------------------------------------------------');
+  if (ownedDomains.length === 0) {
+    console.log('ENLACE(S) .CHAIN PROPIOS: (ninguno todavia)');
+    console.log('  Tip: ejecuta "chain-publica mi-perfil.chain" con el nodo encendido.');
+  } else {
+    console.log('ENLACE(S) .CHAIN PROPIOS:');
+    for (const d of ownedDomains) {
+      console.log(`  - ${d.name} -> ${d.contentHash.slice(0, 16)}... (bloque #${d.blockIndex})`);
+      if (d.localUrl) {
+        console.log(`    Ver local: ${d.localUrl}`);
+      }
+    }
+    console.log('  NOTA: No publiques el parametro ?key=... si el contenido es privado.');
+  }
+  if (registeredResult) {
+    console.log('------------------------------------------------------------');
+    console.log(`PERFIL PUBLICADO/ACTUALIZADO: ${registeredResult.name} (bloque #${registeredResult.blockIndex}, gas=${registeredResult.gas})`);
+  }
+  console.log('============================================================\n');
+}
+
+function formatMiningStatus(st) {
+  const stateLabel = st.active ? (st.miningNow ? 'MINANDO' : 'ACTIVO (espera)') : 'DETENIDO';
+  return [
+    `Estado: ${stateLabel}`,
+    `Bloque: #${st.chainHeight}`,
+    `Minados sesion: ${st.blocksMined || 0}`,
+    `Saldo: ${st.balance}`,
+    `Tasa: ${st.lastHashrateHps || 0} H/s`,
+    `Peers: ${st.peerCount || 0}`,
+    `Intervalo: ${st.intervalMs || 0} ms`,
+  ].join(' | ');
+}
+
+async function runMinarCommand(config) {
+  if (config.stopMining) {
+    const res = await httpJsonRequest(config.api, 'POST', '/mining/stop', {});
+    if (config.jsonOutput) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`[MINAR] Minado continuo detenido. ${formatMiningStatus(res)}`);
+    }
+    return;
+  }
+
+  if (config.statusOnly) {
+    const res = await httpJsonRequest(config.api, 'GET', '/mining/status');
+    if (config.jsonOutput) {
+      console.log(JSON.stringify(res, null, 2));
+    } else {
+      console.log(`[MINAR] ${formatMiningStatus(res)}`);
+    }
+    return;
+  }
+
+  if (config.standalone) {
+    const realDir = ensureSafeDataDir(config.dataDir);
+    const wallet = loadOrCreateWallet(realDir);
+    const blockchain = loadOrCreateBlockchain(config, realDir);
+    let stopped = false;
+
+    const onSignal = () => {
+      if (stopped) return;
+      stopped = true;
+      console.log('\n[MINAR] Deteniendo minado standalone...');
+    };
+    process.once('SIGINT', onSignal);
+    process.once('SIGTERM', onSignal);
+
+    if (!config.jsonOutput) {
+      console.log(`[MINAR] Modo standalone | wallet=${wallet.address} | dificultad=${blockchain.difficulty}`);
+    }
+    let minedCount = 0;
+    while (!stopped) {
+      const res = await blockchain.minePendingTransactionsAsync(wallet.address, {
+        yieldEvery: 2000,
+        shouldStop: () => stopped,
+      });
+      if (res.cancelled || stopped) break;
+      if (res.mined && res.block) {
+        saveBlockchain(realDir, blockchain);
+        minedCount += 1;
+        const hps = res.durationMs > 0 ? Math.round((res.hashesTried || 0) / (res.durationMs / 1000)) : 0;
+        const rewardTx = res.block.transactions.find((t) => t.type === TX_TYPES.REWARD && t.to === wallet.address);
+        const rewardAmt = rewardTx ? rewardTx.amount : 0;
+        if (config.jsonOutput) {
+          console.log(JSON.stringify({
+            index: res.block.index,
+            hash: res.block.hash,
+            reward: rewardAmt,
+            hashesTried: res.hashesTried,
+            durationMs: res.durationMs,
+            hashrateHps: hps,
+            balance: blockchain.getBalance(wallet.address),
+          }));
+        } else {
+          console.log(
+            `[MINAR] Bloque #${res.block.index} minado | hash=${res.block.hash.slice(0, 16)}... | +${rewardAmt} | ${hps} H/s | saldo=${blockchain.getBalance(wallet.address)}`
+          );
+        }
+        if (config.once) break;
+      }
+      if (!stopped && !config.once) {
+        await new Promise((r) => {
+          const t = setTimeout(r, config.mineIntervalMs);
+          t.unref();
+        });
+      }
+    }
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    if (!config.jsonOutput) {
+      console.log(`[MINAR] Sesion finalizada (bloques minados: ${minedCount}).`);
+    }
+    return;
+  }
+
+  // Default: attach to running local node API and start continuous mining loop
+  const startPayload = config.mineIntervalMs ? { intervalMs: config.mineIntervalMs } : {};
+  let initial;
+  try {
+    initial = await httpJsonRequest(config.api, 'POST', '/mining/start', startPayload);
+  } catch (err) {
+    throw new Error(
+      `No se pudo contactar al nodo local en ${config.api} (${err.message}). Inicia "chain-nodo" primero o usa "--standalone".`
+    );
+  }
+
+  if (config.jsonOutput) {
+    console.log(JSON.stringify(initial, null, 2));
+    return;
+  }
+
+  console.log('[MINAR] Minado continuo iniciado en el nodo local. Pulsa Ctrl+C para salir de esta vista.');
+  console.log(`[MINAR] ${formatMiningStatus(initial)}`);
+
+  await new Promise((resolve) => {
+    let closed = false;
+    const poll = setInterval(async () => {
+      if (closed) return;
+      try {
+        const st = await httpJsonRequest(config.api, 'GET', '/mining/status', null, 3000);
+        console.log(`[MINAR] ${formatMiningStatus(st)}`);
+      } catch (err) {
+        console.warn(`[MINAR] No se pudo consultar el nodo: ${err.message}`);
+      }
+    }, 1000);
+
+    const onExit = async () => {
+      if (closed) return;
+      closed = true;
+      clearInterval(poll);
+      if (config.stopOnExit) {
+        try {
+          await httpJsonRequest(config.api, 'POST', '/mining/stop', {}, 2000);
+          console.log('\n[MINAR] Minado detenido en el nodo.');
+        } catch (_err) {
+          console.log('\n[MINAR] Saliendo...');
+        }
+      } else {
+        console.log('\n[MINAR] Deteniendo vista (el nodo sigue minando). Usa "chain-minar --stop" para detenerlo.');
+      }
+      resolve();
+    };
+
+    process.once('SIGINT', onExit);
+    process.once('SIGTERM', onExit);
+  });
+}
+
+function writePidFile(dataDir) {
+  const realDir = ensureSafeDataDir(dataDir);
+  const pidPath = path.join(realDir, 'node.pid');
+  assertNoSymlinkPath(pidPath, realDir);
+  fs.writeFileSync(pidPath, String(process.pid), 'utf8');
+  return pidPath;
+}
+
+function removePidFileIfOwned(dataDir) {
+  try {
+    const realDir = ensureSafeDataDir(dataDir);
+    const pidPath = path.join(realDir, 'node.pid');
+    assertNoSymlinkPath(pidPath, realDir);
+    if (!fs.existsSync(pidPath)) return;
+    const raw = fs.readFileSync(pidPath, 'utf8').trim();
+    if (raw === String(process.pid)) {
+      fs.unlinkSync(pidPath);
+    }
+  } catch (_err) {
+    // Ignore cleanup errors
+  }
+}
+
+function resolveServiceCmd(config) {
+  if (config && config.serviceCmd) {
+    const resolved = path.resolve(config.serviceCmd);
+    return fs.existsSync(resolved) ? resolved : null;
+  }
+  const candidate = path.resolve(
+    __dirname,
+    '..',
+    'bin',
+    process.platform === 'win32' ? 'chain-servicio.cmd' : 'chain-servicio'
+  );
+  return fs.existsSync(candidate) ? candidate : null;
+}
+
+function invokeServiceCmd(serviceCmd, action, { json = false } = {}) {
+  const allowedActions = new Set(['enable', 'disable', 'start', 'stop', 'status']);
+  if (!allowedActions.has(action)) {
+    throw new Error(`Accion de servicio no permitida: ${action}`);
+  }
+  const lower = serviceCmd.toLowerCase();
+  const opts = { encoding: 'utf8', timeout: 15000 };
+
+  if (lower.endsWith('.ps1')) {
+    const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', serviceCmd, action];
+    if (json) args.push('-Json');
+    return execFileSync('powershell.exe', args, opts);
+  }
+  if (lower.endsWith('.js')) {
+    const args = [serviceCmd, action];
+    if (json) args.push('--json');
+    return execFileSync(process.execPath, args, opts);
+  }
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(serviceCmd)) {
+    const siblingPs1 = path.join(path.dirname(serviceCmd), 'service-ctl.ps1');
+    if (path.basename(serviceCmd).toLowerCase() === 'chain-servicio.cmd' && fs.existsSync(siblingPs1)) {
+      const args = ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', siblingPs1, action];
+      if (json) args.push('-Json');
+      return execFileSync('powershell.exe', args, opts);
+    }
+    const args = ['/d', '/s', '/c', serviceCmd, action];
+    if (json) args.push('-Json');
+    return execFileSync(process.env.ComSpec || 'cmd.exe', args, opts);
+  }
+  const args = [action];
+  if (json) args.push('--json');
+  return execFileSync(serviceCmd, args, opts);
+}
+
+function detectAutostartEnabled(config) {
+  const serviceCmd = resolveServiceCmd(config);
+  if (serviceCmd) {
+    try {
+      const raw = invokeServiceCmd(serviceCmd, 'status', { json: true }).trim();
+      const parsed = JSON.parse(raw);
+      return Boolean(parsed.startupEnabled || parsed.enabled);
+    } catch (_err) {
+      // Fall through to path check
+    }
+  }
+  if (process.platform === 'win32') {
+    const startupVbs = path.join(
+      process.env.APPDATA || '',
+      'Microsoft',
+      'Windows',
+      'Start Menu',
+      'Programs',
+      'Startup',
+      'mi-chain-nodo.vbs'
+    );
+    return fs.existsSync(startupVbs);
+  }
+  if (process.platform === 'darwin') {
+    return fs.existsSync(path.join(os.homedir(), 'Library', 'LaunchAgents', 'com.mi-chain.node.plist'));
+  }
+  return fs.existsSync(path.join(os.homedir(), '.config', 'systemd', 'user', 'mi-chain.service'));
+}
+
+function createLineReader() {
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    terminal: Boolean(process.stdin.isTTY),
+  });
+  const queue = [];
+  const waiters = [];
+  let closed = false;
+
+  rl.on('line', (line) => {
+    if (waiters.length > 0) {
+      waiters.shift()(line);
+    } else {
+      queue.push(line);
+    }
+  });
+  rl.on('close', () => {
+    closed = true;
+    while (waiters.length > 0) {
+      waiters.shift()(null);
+    }
+  });
+
+  return {
+    ask(promptText) {
+      if (queue.length > 0) {
+        process.stdout.write(promptText);
+        return Promise.resolve(queue.shift());
+      }
+      if (closed) {
+        return Promise.resolve(null);
+      }
+      process.stdout.write(promptText);
+      return new Promise((resolve) => waiters.push(resolve));
+    },
+    close() {
+      rl.close();
+    },
+  };
+}
+
+async function runMenuMode(config) {
+  const reader = createLineReader();
+  try {
+    while (true) {
+      let nodeOnline = false;
+      let status = null;
+      let mining = null;
+      let localHeight = null;
+      let localBalance = null;
+
+      try {
+        status = await httpJsonRequest(config.api, 'GET', '/status', null, 1200);
+        mining = await httpJsonRequest(config.api, 'GET', '/mining/status', null, 1200);
+        nodeOnline = true;
+      } catch (_err) {
+        try {
+          const wallet = loadOrCreateWallet(config.dataDir);
+          const localChain = loadOrCreateBlockchain(config, config.dataDir, { warn() {} });
+          localHeight = localChain.getLatestBlock().index;
+          localBalance = localChain.getBalance(wallet.address);
+        } catch (_err2) {
+          // Ignore unreadable local chain
+        }
+      }
+
+      const autostart = detectAutostartEnabled(config);
+
+      console.log('\n============================================================');
+      console.log('                 MI-CHAIN - MENU PRINCIPAL');
+      console.log('============================================================');
+      if (nodeOnline && status) {
+        const mineriaTxt = mining && mining.active ? 'ACTIVA' : 'DETENIDA';
+        console.log(`Nodo:   ACTIVO (API 127.0.0.1:${status.apiPort})`);
+        console.log(`Estado: peers=${(status.peers || []).length} | altura=#${status.chainHeight} | saldo=${status.balance} | mineria=${mineriaTxt}`);
+      } else {
+        const extra = localHeight !== null ? ` | local altura=#${localHeight} | saldo=${localBalance}` : '';
+        console.log(`Nodo:   DETENIDO${extra}`);
+      }
+      console.log(`Servicio al encender: ${autostart ? 'ACTIVO' : 'INACTIVO'}`);
+      console.log('------------------------------------------------------------');
+      console.log('  1 - Ver clave privada (secreta, solo local)');
+      console.log('  2 - Ver clave publica / enlace .chain');
+      console.log('  3 - Proceso de minado');
+      console.log('  4 - Servicio en segundo plano / inicio automatico');
+      console.log('  0 - Salir');
+      console.log('============================================================');
+
+      const choiceRaw = await reader.ask('Elige una opcion [0-4]: ');
+      if (choiceRaw === null) {
+        console.log('\nSaliendo del menu. Si el nodo esta activo, sigue trabajando en segundo plano.');
+        break;
+      }
+      const choice = choiceRaw.trim();
+
+      if (choice === '0') {
+        console.log('Saliendo del menu. Si el nodo esta activo, sigue trabajando en segundo plano.');
+        break;
+      }
+
+      if (choice === '1') {
+        await runPrivadaCommand({ ...config, jsonOutput: false });
+        continue;
+      }
+
+      if (choice === '2') {
+        await runPublicaCommand({ ...config, name: null, jsonOutput: false });
+        const domainRaw = await reader.ask('Escribe un nombre (ej. mi-web.chain) para registrar/actualizar o Enter para volver: ');
+        if (domainRaw === null) {
+          console.log('\nSaliendo del menu. Si el nodo esta activo, sigue trabajando en segundo plano.');
+          break;
+        }
+        const domain = domainRaw.trim();
+        if (domain) {
+          try {
+            await runPublicaCommand({ ...config, name: domain, jsonOutput: false });
+          } catch (err) {
+            console.error(`[ERROR] ${err.message}`);
+          }
+        }
+        continue;
+      }
+
+      if (choice === '3') {
+        if (nodeOnline && mining) {
+          console.log(`\n[MINAR] ${formatMiningStatus(mining)}`);
+          const subRaw = await reader.ask('[v] Ver en vivo | [i] Iniciar mineria | [d] Detener mineria | [Enter] Volver: ');
+          if (subRaw === null) {
+            console.log('\nSaliendo del menu. Si el nodo esta activo, sigue trabajando en segundo plano.');
+            break;
+          }
+          const sub = subRaw.trim().toLowerCase();
+          try {
+            if (sub === 'i') {
+              const res = await httpJsonRequest(config.api, 'POST', '/mining/start', { intervalMs: config.mineIntervalMs });
+              console.log(`[MINAR] Mineria iniciada. ${formatMiningStatus(res)}`);
+            } else if (sub === 'd') {
+              const res = await httpJsonRequest(config.api, 'POST', '/mining/stop', {});
+              console.log(`[MINAR] Mineria detenida. ${formatMiningStatus(res)}`);
+            } else if (sub === 'v') {
+              if (process.stdin.isTTY) {
+                await runMinarCommand({ ...config, statusOnly: false, stopMining: false, standalone: false, jsonOutput: false });
+              } else {
+                const res = await httpJsonRequest(config.api, 'GET', '/mining/status');
+                console.log(`[MINAR] ${formatMiningStatus(res)}`);
+              }
+            }
+          } catch (err) {
+            console.error(`[ERROR] ${err.message}`);
+          }
+        } else {
+          const subRaw = await reader.ask('El nodo esta detenido. ¿Minar 1 bloque en modo standalone? [s/Enter]: ');
+          if (subRaw === null) {
+            console.log('\nSaliendo del menu. Si el nodo esta activo, sigue trabajando en segundo plano.');
+            break;
+          }
+          if (subRaw.trim().toLowerCase() === 's') {
+            try {
+              await runMinarCommand({ ...config, standalone: true, once: true, jsonOutput: false });
+            } catch (err) {
+              console.error(`[ERROR] ${err.message}`);
+            }
+          }
+        }
+        continue;
+      }
+
+      if (choice === '4') {
+        const serviceCmd = resolveServiceCmd(config);
+        if (!serviceCmd) {
+          console.log('\n[SERVICIO] chain-servicio no esta instalado en este entorno.');
+          console.log('           Ejecuta install.ps1 (Windows) o install.sh (Linux/macOS) para habilitarlo.');
+          await reader.ask('Pulsa Enter para volver: ');
+          continue;
+        }
+        try {
+          console.log('\n' + invokeServiceCmd(serviceCmd, 'status').trim());
+        } catch (err) {
+          console.error(`[ERROR] ${err.message}`);
+        }
+        const subRaw = await reader.ask(
+          '[a] Activar al iniciar PC | [d] Desactivar | [i] Iniciar en segundo plano | [p] Detener nodo | [e] Ver estado | [Enter] Volver: '
+        );
+        if (subRaw === null) {
+          console.log('\nSaliendo del menu. Si el nodo esta activo, sigue trabajando en segundo plano.');
+          break;
+        }
+        const sub = subRaw.trim().toLowerCase();
+        const actionMap = { a: 'enable', d: 'disable', i: 'start', p: 'stop', e: 'status' };
+        if (actionMap[sub]) {
+          try {
+            const out = invokeServiceCmd(serviceCmd, actionMap[sub]).trim();
+            if (out) console.log('\n' + out);
+          } catch (err) {
+            console.error(`[ERROR] ${err.message}`);
+          }
+        }
+        continue;
+      }
+
+      console.log('Opcion no valida. Escribe 1, 2, 3, 4 o 0.');
+    }
+  } finally {
+    reader.close();
+  }
+}
+
+async function runClientMode(config) {
+  if (config.mode === 'menu') {
+    await runMenuMode(config);
+    return;
+  }
+  if (config.mode === 'privada') {
+    await runPrivadaCommand(config);
+    return;
+  }
+  if (config.mode === 'publica') {
+    await runPublicaCommand(config);
+    return;
+  }
+  if (config.mode === 'minar') {
+    await runMinarCommand(config);
+    return;
+  }
+
+  let result;
+  switch (config.mode) {
+    case 'status':
+      result = await httpJsonRequest(config.api, 'GET', '/status');
+      break;
+    case 'peers':
+      result = await httpJsonRequest(config.api, 'GET', '/peers');
+      break;
+    case 'mine':
+      result = await httpJsonRequest(config.api, 'POST', '/mine', {});
+      break;
+    case 'transfer':
+      if (!config.to || !Number.isFinite(config.amount)) {
+        throw new Error('Mode "transfer" requires --to <address> and --amount <number>');
+      }
+      result = await httpJsonRequest(config.api, 'POST', '/transfer', {
+        to: config.to,
+        amount: config.amount,
+        autoMine: config.autoMine,
+      });
+      break;
+    case 'publish':
+      if (!config.file || !config.name) {
+        throw new Error('Mode "publish" requires --file <path> and --name <virtual-domain>');
+      }
+      result = await httpJsonRequest(config.api, 'POST', '/publish', {
+        filePath: path.resolve(config.file),
+        name: config.name,
+        encryptionKeyHex: config.key || undefined,
+        autoMine: config.autoMine,
+      });
+      break;
+    case 'update':
+      if (!config.name || (!config.file && !config.contentHash)) {
+        throw new Error('Mode "update" requires --name <virtual-domain> and either --file <path> or --content-hash <hash>');
+      }
+      result = await httpJsonRequest(config.api, 'POST', '/update-name', {
+        name: config.name,
+        filePath: config.file ? path.resolve(config.file) : undefined,
+        contentHash: config.contentHash || undefined,
+        encryptionKeyHex: config.key || undefined,
+        autoMine: config.autoMine,
+      });
+      break;
+    case 'fetch':
+      if (!config.name || !config.key || !config.out) {
+        throw new Error('Mode "fetch" requires --name <virtual-domain> --key <hex-key> --out <output-path>');
+      }
+      result = await httpJsonRequest(config.api, 'POST', '/fetch', {
+        name: config.name,
+        encryptionKey: config.key,
+        outputPath: path.resolve(config.out),
+        timeoutMs: config.timeoutMs,
+      });
+      break;
+    default:
+      throw new Error(`Unsupported mode: ${config.mode}`);
+  }
+  console.log(JSON.stringify(result, null, 2));
+}
+
+async function waitFor(predicate, timeoutMs = 10000, label = 'condition') {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error(`Timeout (${timeoutMs}ms) waiting for ${label}`);
+}
+
+function assertDemo(cond, message) {
+  if (!cond) {
+    throw new Error(`DEMO ASSERTION FAILED: ${message}`);
+  }
+}
+
+async function runDemo(config) {
+  const baseDataDir = config.dataDir && !config.dataDir.endsWith(`node-${config.port}`)
+    ? config.dataDir
+    : path.resolve(process.cwd(), 'data');
+  const dir1 = path.join(baseDataDir, 'demo-node-1');
+  const dir2 = path.join(baseDataDir, 'demo-node-2');
+
+  fs.rmSync(dir1, { recursive: true, force: true });
+  fs.rmSync(dir2, { recursive: true, force: true });
+  fs.mkdirSync(dir1, { recursive: true });
+  fs.mkdirSync(dir2, { recursive: true });
+
+  const port1 = config.port;
+  const port2 = config.port === 0 ? 0 : config.port + 1;
+
+  const node1 = createNodeRuntime({
+    host: config.host,
+    port: port1,
+    dataDir: dir1,
+    difficulty: config.difficulty,
+    chunkSize: config.chunkSize,
+    maxBlockSize: config.maxBlockSize,
+    networkId: config.networkId,
+    localMode: true,
+    region: 'eu-west',
+    latencyMs: 0,
+    pingIntervalMs: 1000,
+  });
+
+  const node2 = createNodeRuntime({
+    host: config.host,
+    port: port2,
+    dataDir: dir2,
+    difficulty: config.difficulty,
+    chunkSize: config.chunkSize,
+    maxBlockSize: config.maxBlockSize,
+    networkId: config.networkId,
+    localMode: true,
+    region: 'us-east',
+    latencyMs: 15,
+    pingIntervalMs: 1000,
+  });
+
+  try {
+    console.log('\n=== DEMO END-TO-END: BLOCKCHAIN P2P ZERO-TRUST + ALMACENAMIENTO CIFRADO ===\n');
+
+    console.log('[1/9] Iniciando Nodo 1 y Nodo 2 con identidad ECDSA y handshake firmado (RFC 6455)...');
+    await node1.p2p.start();
+    await node2.p2p.start();
+    const peerInfo = await node2.p2p.connectToPeer(`ws://${config.host}:${node1.p2p.port}`);
+    assertDemo(peerInfo && peerInfo.handshaked, 'Handshake P2P no se completo');
+    await waitFor(
+      () =>
+        node1.p2p.getPeers().some((p) => p.rttMs !== null) &&
+        node2.p2p.getKnownPeers().some((p) => p.nodeId === node1.p2p.nodeId),
+      5000,
+      'medicion RTT y PEER_EXCHANGE'
+    );
+    const n1Peer = node1.p2p.getPeersByLatency()[0];
+    console.log(`      Nodo 1 (${node1.p2p.region}) nodeId=${node1.p2p.nodeId} | wallet=${node1.wallet.address}`);
+    console.log(`      Nodo 2 (${node2.p2p.region}) nodeId=${node2.p2p.nodeId} | wallet=${node2.wallet.address}`);
+    console.log(`      Handshake ECDSA completado | RTT medido desde Nodo 1: ${n1Peer.rttMs.toFixed(2)} ms | PEER_EXCHANGE ok.\n`);
+
+    console.log('[2/9] Creando archivo de ejemplo (~150 KB, > 2 chunks de 64 KB) y probando deduplicacion...');
+    const sampleFile = path.join(dir1, 'documento-secreto-v1.txt');
+    const lineBlock = 'BLOQUE-CONFIDENCIAL-DE-PRUEBA-P2P-BLOCKCHAIN-AES-256-GCM-0123456789ABCDEF\n';
+    const header1 = 'VERSION=1 | TITULO=Expediente Secreto Distribuido\n';
+    const payloadV1 = Buffer.from(header1 + lineBlock.repeat(2080), 'utf8');
+    fs.writeFileSync(sampleFile, payloadV1);
+
+    const encKey = generateEncryptionKey();
+    const encKeyHex = encKey.toString('hex');
+    const store1 = node1.storage.storeFile(sampleFile, encKey);
+    const firstChunkMeta = store1.manifest.chunks[0];
+    const firstChunkBuf = node1.storage.getChunk(firstChunkMeta.hash);
+    const dedupCheck = node1.storage.saveChunk(firstChunkMeta.hash, firstChunkBuf);
+    const store1SecondEncrypt = node1.storage.storeFile(sampleFile, encKey);
+    assertDemo(store1.manifest.chunks.length > 2, 'El archivo debe fragmentarse en mas de 2 chunks');
+    assertDemo(dedupCheck.deduplicated === true && dedupCheck.stored === false, 'saveChunk debe deduplicar un chunk identico existente');
+    console.log(`      Archivo v1: ${payloadV1.length} bytes | chunks: ${store1.manifest.chunks.length}`);
+    console.log(`      1er guardado: newChunks=${store1.newChunks}, deduplicatedChunks=${store1.deduplicatedChunks}`);
+    console.log(`      Re-entrega chunk ${firstChunkMeta.hash.slice(0, 12)}...: deduplicated=${dedupCheck.deduplicated}, stored=${dedupCheck.stored}`);
+    console.log(`      2do cifrado (nuevo IV aleatorio AES-GCM): contentHash distinto=${store1SecondEncrypt.contentHash !== store1.contentHash}\n`);
+
+    console.log('[3/9] Cifrado local AES-256-GCM verificado antes de salir de Nodo 1...');
+    assertDemo(!JSON.stringify(store1.manifest).includes(encKeyHex), 'La clave NO debe estar en el manifest!');
+    console.log(`      Algoritmo: ${store1.manifest.algorithm} | IV: ${store1.manifest.iv}`);
+    console.log(`      SHA-256 original: ${store1.manifest.originalHash}`);
+    console.log(`      SHA-256 cifrado:  ${store1.manifest.encryptedHash}`);
+    console.log(`      contentHash:      ${store1.contentHash} (clave fuera de banda)\n`);
+
+    console.log(`[4/9] Nodo 1 mina bloque de recompensa inicial (PoW dificultad=${config.difficulty}) y difunde...`);
+    const rewardBlock = node1.blockchain.minePendingTransactions(node1.wallet.address);
+    node1.p2p.broadcastBlock(rewardBlock);
+    node1.saveChain();
+    await waitFor(
+      () => node2.blockchain.getLatestBlock().index === rewardBlock.index,
+      10000,
+      'sincronizacion del bloque recompensa en Nodo 2'
+    );
+    console.log(`      Bloque #${rewardBlock.index} minado | hash=${rewardBlock.hash}`);
+    console.log(`      Saldo Nodo 1: ${node1.blockchain.getBalance(node1.wallet.address)}\n`);
+
+    const domain = 'documento-secreto.chain';
+    console.log(`[5/9] Registrando dominio virtual '${domain}' -> contentHash v1 (sin IP) y difundiendo chunks...`);
+    broadcastStoredContent(node1.p2p, node1.storage, store1.contentHash, store1.manifest);
+    const regTx = node1.blockchain.createTransaction(
+      {
+        type: TX_TYPES.REGISTER_NAME,
+        from: node1.wallet.address,
+        name: domain,
+        contentHash: store1.contentHash,
+        data: {
+          fileName: store1.manifest.fileName,
+          originalSize: store1.manifest.originalSize,
+          encryptedSize: store1.manifest.encryptedSize,
+          chunkCount: store1.manifest.chunks.length,
+        },
+        nonce: getNextNonce(node1.blockchain, node1.wallet.address),
+      },
+      node1.wallet
+    );
+    ensureBalanceForFee({
+      blockchain: node1.blockchain,
+      wallet: node1.wallet,
+      p2p: node1.p2p,
+      requiredAmount: regTx.fee,
+      autoMine: true,
+      saveChain: node1.saveChain,
+    });
+    node1.blockchain.addTransaction(regTx);
+    const regBlock = node1.blockchain.minePendingTransactions(node1.wallet.address);
+    node1.p2p.broadcastBlock(regBlock);
+    node1.saveChain();
+    await waitFor(
+      () => node2.blockchain.getLatestBlock().index === regBlock.index,
+      20000,
+      'sincronizacion de REGISTER_NAME en Nodo 2'
+    );
+    await node2.p2p.syncContent(store1.contentHash, { timeoutMs: 10000 });
+    console.log(`      TX REGISTER_NAME: gas=${regTx.gas}, fee=${regTx.fee}, bytes=${regTx.byteSize}`);
+    console.log(`      Bloque #${regBlock.index} sincronizado junto con manifest y ${store1.manifest.chunks.length} chunks en Nodo 2.\n`);
+
+    console.log(`[6/9] Probando UPDATE_NAME (v2) y TRANSFER de tokens Nodo 1 -> Nodo 2...`);
+    const sampleFileV2 = path.join(dir1, 'documento-secreto-v2.txt');
+    const header2 = 'VERSION=2 | TITULO=Expediente Secreto Actualizado\n';
+    const payloadV2 = Buffer.from(header2 + lineBlock.repeat(2080), 'utf8');
+    fs.writeFileSync(sampleFileV2, payloadV2);
+    const store2 = node1.storage.storeFile(sampleFileV2, encKey);
+    broadcastStoredContent(node1.p2p, node1.storage, store2.contentHash, store2.manifest);
+
+    const updTx = node1.blockchain.createTransaction(
+      {
+        type: TX_TYPES.UPDATE_NAME,
+        from: node1.wallet.address,
+        name: domain,
+        contentHash: store2.contentHash,
+        data: {
+          fileName: store2.manifest.fileName,
+          originalSize: store2.manifest.originalSize,
+          encryptedSize: store2.manifest.encryptedSize,
+          chunkCount: store2.manifest.chunks.length,
+          revision: 2,
+        },
+        nonce: getNextNonce(node1.blockchain, node1.wallet.address),
+      },
+      node1.wallet
+    );
+    const transferAmount = 25;
+    const xferTx = node1.blockchain.createTransaction(
+      {
+        type: TX_TYPES.TRANSFER,
+        from: node1.wallet.address,
+        to: node2.wallet.address,
+        amount: transferAmount,
+        nonce: getNextNonce(node1.blockchain, node1.wallet.address) + 1,
+      },
+      node1.wallet
+    );
+    ensureBalanceForFee({
+      blockchain: node1.blockchain,
+      wallet: node1.wallet,
+      p2p: node1.p2p,
+      requiredAmount: updTx.fee,
+      autoMine: true,
+      saveChain: node1.saveChain,
+    });
+    node1.blockchain.addTransaction(updTx);
+    const updBlock = node1.blockchain.minePendingTransactions(node1.wallet.address);
+    node1.p2p.broadcastBlock(updBlock);
+    node1.saveChain();
+
+    ensureBalanceForFee({
+      blockchain: node1.blockchain,
+      wallet: node1.wallet,
+      p2p: node1.p2p,
+      requiredAmount: xferTx.fee + transferAmount,
+      autoMine: true,
+      saveChain: node1.saveChain,
+    });
+    node1.blockchain.addTransaction(xferTx);
+    const txBlock = node1.blockchain.minePendingTransactions(node1.wallet.address);
+    node1.p2p.broadcastBlock(txBlock);
+    node1.saveChain();
+
+    await waitFor(
+      () => node2.blockchain.getLatestBlock().index === txBlock.index,
+      20000,
+      'sincronizacion de UPDATE_NAME y TRANSFER en Nodo 2'
+    );
+    console.log(`      UPDATE_NAME -> contentHash v2=${store2.contentHash} (gas=${updTx.gas}, fee=${updTx.fee})`);
+    console.log(`      TRANSFER -> ${transferAmount} tokens a Nodo 2 | saldo Nodo 2 = ${node2.blockchain.getBalance(node2.wallet.address)}\n`);
+
+    console.log('[7/9] Verificando integridad de la cadena y ausencia de IPs en registro de nombres...');
+    assertDemo(node1.blockchain.isChainValid() === true, 'Cadena de Nodo 1 invalida');
+    assertDemo(node2.blockchain.isChainValid() === true, 'Cadena de Nodo 2 invalida');
+    assertDemo(
+      node1.blockchain.getLatestBlock().index === node2.blockchain.getLatestBlock().index,
+      'Alturas de cadena no coinciden'
+    );
+    assertDemo(
+      node1.blockchain.getLatestBlock().hash === node2.blockchain.getLatestBlock().hash,
+      'Hash de punta no coincide'
+    );
+    const resolved = node2.blockchain.resolveName(domain);
+    assertDemo(resolved && resolved.contentHash === store2.contentHash, 'El dominio no resuelve al contentHash v2 en Nodo 2');
+    const resolvedStr = JSON.stringify(resolved);
+    assertDemo(!resolvedStr.includes('127.0.0.1'), 'Se filtro una IP en el registro de nombres!');
+    assertDemo(node2.blockchain.getBalance(node2.wallet.address) === transferAmount, 'Saldo de Nodo 2 incorrecto tras TRANSFER');
+    console.log(`      Ambos nodos validos en altura #${node2.blockchain.getLatestBlock().index} | tip=${node2.blockchain.getLatestBlock().hash}`);
+    console.log(`      Registro resuelto en Nodo 2: ${resolvedStr}\n`);
+
+    console.log('[8/9] Nodo 2 sincroniza (en orden de latencia), reconstruye y descifra el archivo...');
+    const syncInfo = await node2.p2p.syncContent(resolved.contentHash, { timeoutMs: 10000 });
+    assertDemo(syncInfo.verified === true, 'syncContent no verifico el contenido');
+    const recMem = node2.storage.reconstructFile(resolved.contentHash, encKeyHex, null);
+    assertDemo(recMem.buffer.equals(payloadV2), 'El archivo reconstruido en memoria no coincide byte a byte con el original!');
+    assertDemo(recMem.originalHash === store2.manifest.originalHash, 'El SHA-256 original no coincide!');
+
+    let wrongKeyFailed = false;
+    const wrongKeyHex = generateEncryptionKey().toString('hex');
+    try {
+      node2.storage.reconstructFile(resolved.contentHash, wrongKeyHex, null);
+    } catch (_err) {
+      wrongKeyFailed = true;
+    }
+    assertDemo(wrongKeyFailed, 'Descifrar con clave incorrecta debio fallar!');
+    console.log(`      Descifrado en memoria verificado byte a byte (${recMem.originalSize} bytes)`);
+    console.log(`      SHA-256 coincidente: ${recMem.originalHash}`);
+    console.log('      Prueba con clave incorrecta: rechazada correctamente.\n');
+
+    console.log('[9/9] Cerrando nodos limpiamente...');
+    console.log('      Stats P2P Nodo 1:', JSON.stringify(node1.p2p.getStats()));
+    console.log('      Stats P2P Nodo 2:', JSON.stringify(node2.p2p.getStats()));
+    console.log('\n=== DEMO COMPLETADA CON EXITO ===\n');
+  } finally {
+    await node1.miningController.shutdown();
+    await node2.miningController.shutdown();
+    await node2.p2p.stop();
+    await node1.p2p.stop();
+  }
+}
+
+async function runNodeMode(config) {
+  const runtime = createNodeRuntime(config);
+  const { wallet, storage, blockchain, p2p, miningController, saveChain } = runtime;
+
+  p2p.on('peer:handshake', (peer) => {
+    console.log(`[P2P] Handshake ECDSA completado con ${peer.nodeId} (region=${peer.region || 'n/a'})`);
+  });
+  p2p.on('peer:discovered', (peer) => {
+    console.log(`[DISCOVERY] Peer descubierto via PEER_EXCHANGE: ${peer.nodeId} (region=${peer.region || 'n/a'})`);
+  });
+  p2p.on('chain:replaced', (evt) => {
+    console.log(`[CHAIN] Cadena reemplazada (nueva altura=${evt.chainHeight}, longitud=${evt.length})`);
+  });
+  p2p.on('block:received', (evt) => {
+    console.log(`[BLOCK] Nuevo bloque #${evt.block.index} recibido (${evt.block.hash.slice(0, 12)}...)`);
+  });
+  p2p.on('manifest:received', (evt) => {
+    console.log(`[STORAGE] Manifest recibido ${evt.contentHash.slice(0, 12)}... (nuevo=${evt.isNew})`);
+  });
+  p2p.on('peer:rate_limited', (evt) => {
+    console.warn(`[SECURITY] Peer limitado por tasa (${evt.nodeId || evt.peerId}, violaciones=${evt.violations}/${evt.maxViolations})`);
+  });
+  p2p.on('peer:security_blocked', (evt) => {
+    console.warn(`[SECURITY] Mensaje bloqueado (${evt.reason}, peer=${evt.nodeId || evt.peerId})`);
+  });
+
+  await p2p.start();
+  writePidFile(config.dataDir);
+  console.log(`[NODE] P2P escuchando en ws://${p2p.host}:${p2p.port} (localMode=${p2p.localMode}, region=${p2p.region || 'n/a'})`);
+  console.log(`[NODE] Node ID: ${p2p.nodeId}`);
+  console.log(`[NODE] Wallet:  ${wallet.address}`);
+  console.log(`[NODE] Cadena:  altura #${blockchain.getLatestBlock().index} (persistencia en chain.json)`);
+
+  let apiServer = null;
+  if (config.apiPort > 0) {
+    apiServer = createApiServer({ config, wallet, storage, blockchain, p2p, miningController, saveChain });
+    await new Promise((resolve, reject) => {
+      apiServer.once('error', reject);
+      apiServer.listen({ port: config.apiPort, host: '127.0.0.1', ipv6Only: false }, () => {
+        apiServer.removeListener('error', reject);
+        resolve();
+      });
+    });
+    console.log(`[API] Control/Visor aislado escuchando en http://127.0.0.1:${config.apiPort}`);
+  }
+
+  let shuttingDown = false;
+  const reconnectIntervalMs = config.reconnectIntervalMs || 0;
+  const bootstrapStates = new Map();
+  for (const peerUrl of config.peers) {
+    bootstrapStates.set(peerUrl, {
+      activePeerId: null,
+      activeNodeId: null,
+      connecting: false,
+      hadSuccess: false,
+      delayMs: reconnectIntervalMs > 0 ? reconnectIntervalMs : DEFAULT_RECONNECT_INTERVAL_MS,
+      nextAttemptAt: 0,
+    });
+  }
+
+  p2p.on('peer:disconnected', (evt) => {
+    for (const [peerUrl, st] of bootstrapStates.entries()) {
+      if (st.activePeerId === evt.peerId || (evt.nodeId && st.activeNodeId === evt.nodeId)) {
+        st.activePeerId = null;
+        st.activeNodeId = null;
+        st.delayMs = reconnectIntervalMs > 0 ? reconnectIntervalMs : DEFAULT_RECONNECT_INTERVAL_MS;
+        st.nextAttemptAt = Date.now() + st.delayMs;
+        if (!shuttingDown && reconnectIntervalMs > 0) {
+          console.log(`[P2P] Desconectado de ${peerUrl}; reintentando en ${st.delayMs} ms`);
+        }
+      }
+    }
+  });
+
+  const attemptBootstrap = async (peerUrl) => {
+    const st = bootstrapStates.get(peerUrl);
+    if (!st || shuttingDown || st.connecting || st.activePeerId) return;
+    st.connecting = true;
+    try {
+      const peerInfo = await p2p.connectToPeer(peerUrl);
+      if (peerInfo && peerInfo.id) {
+        st.activePeerId = peerInfo.id;
+        st.activeNodeId = peerInfo.nodeId || null;
+        const wasReconnect = st.hadSuccess;
+        st.hadSuccess = true;
+        st.delayMs = reconnectIntervalMs > 0 ? reconnectIntervalMs : DEFAULT_RECONNECT_INTERVAL_MS;
+        st.nextAttemptAt = 0;
+        console.log(`[P2P] ${wasReconnect ? 'Reconectado' : 'Conectado'} a ${peerUrl}`);
+      }
+    } catch (err) {
+      const waitMs = st.delayMs;
+      st.nextAttemptAt = Date.now() + waitMs;
+      st.delayMs = Math.min(MAX_RECONNECT_BACKOFF_MS, waitMs * 2);
+      console.warn(`[P2P] No se pudo conectar a ${peerUrl}: ${err.message}${reconnectIntervalMs > 0 ? ` (reintento en ${waitMs} ms)` : ''}`);
+    } finally {
+      st.connecting = false;
+    }
+  };
+
+  for (const peerUrl of config.peers) {
+    await attemptBootstrap(peerUrl);
+  }
+
+  let reconnectTimer = null;
+  if (reconnectIntervalMs > 0 && bootstrapStates.size > 0) {
+    const sweepMs = Math.min(500, reconnectIntervalMs);
+    reconnectTimer = setInterval(() => {
+      if (shuttingDown) return;
+      const now = Date.now();
+      for (const [peerUrl, st] of bootstrapStates.entries()) {
+        if (!st.activePeerId && !st.connecting && now >= st.nextAttemptAt) {
+          attemptBootstrap(peerUrl).catch(() => {});
+        }
+      }
+    }, sweepMs);
+    reconnectTimer.unref();
+  }
+
+  if (config.mineLoop) {
+    miningController.start(config.mineIntervalMs);
+    console.log(`[MINER] Minado continuo automatico activado (intervalo=${config.mineIntervalMs} ms)`);
+  }
+
+  const shutdown = async (signal) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    if (reconnectTimer) {
+      clearInterval(reconnectTimer);
+      reconnectTimer = null;
+    }
+    console.log(`\n[NODE] Recibido ${signal}, cerrando y guardando chain.json...`);
+    await miningController.shutdown();
+    try {
+      saveChain();
+    } catch (_err) {
+      // Ignore save error during shutdown
+    }
+    if (apiServer) {
+      await new Promise((resolve) => apiServer.close(() => resolve()));
+    }
+    await p2p.stop();
+    removePidFileIfOwned(config.dataDir);
+    process.exit(0);
+  };
+
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+async function main() {
+  const config = buildConfig(process.argv.slice(2), process.env);
+
+  if (config.mode === 'demo') {
+    await runDemo(config);
+    return;
+  }
+  if (config.mode === 'node') {
+    await runNodeMode(config);
+    return;
+  }
+  await runClientMode(config);
+}
+
+if (require.main === module) {
+  main().catch((err) => {
+    console.error(`[ERROR] ${err && err.stack ? err.stack : err}`);
+    process.exit(1);
+  });
+}
+
+module.exports = {
+  buildConfig,
+  createNodeRuntime,
+  createApiServer,
+  runDemo,
+  runClientMode,
+  runMenuMode,
+  loadOrCreateWallet,
+  loadOrCreateBlockchain,
+  saveBlockchain,
+  loadProfileKeys,
+  saveProfileKey,
+  VIEWER_SECURITY_HEADERS,
+};
