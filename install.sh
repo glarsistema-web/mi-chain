@@ -647,7 +647,7 @@ API_URL="http://127.0.0.1:$CHAIN_API_PORT"
 INDEX_JS="$APP_DIR/index.js"
 SERVICE_CMD="$CHAIN_BIN_DIR/chain-servicio"
 
-set -- "$NODE_BIN" "$INDEX_JS" nodo --data-dir "$DATA_DIR" --port "$CHAIN_PORT" --api-port "$CHAIN_API_PORT"
+set -- "$NODE_BIN" "$INDEX_JS" nodo --data-dir "$DATA_DIR" --port "$CHAIN_PORT" --api-port "$CHAIN_API_PORT" --block-interval-ms 1200000
 if [ "$LOCAL_FLAG" -eq 1 ]; then
   set -- "$@" --local
 fi
@@ -658,7 +658,7 @@ if [ -n "$CHAIN_BOOTSTRAP" ]; then
   set -- "$@" --peers "$CHAIN_BOOTSTRAP"
 fi
 if [ "$AUTO_MINE_FLAG" -eq 1 ]; then
-  set -- "$@" --mine-loop --mine-interval-ms 3000
+  set -- "$@" --mine-loop --mine-interval-ms 1200000
 fi
 write_launcher "$CHAIN_BIN_DIR/chain-nodo" "$@"
 
@@ -690,7 +690,7 @@ fi
 # --- Resumen en espanol ---
 mine_desc="DESACTIVADO (CHAIN_AUTO_MINE=0)"
 if [ "$AUTO_MINE_FLAG" -eq 1 ]; then
-  mine_desc="ACTIVO por defecto (--mine-loop --mine-interval-ms 3000)"
+  mine_desc="ACTIVO (2 tokens cada 20 min, auto-reconexion)"
 fi
 
 printf '\n%s\n' '===================================================================='
@@ -701,11 +701,13 @@ printf '%s\n'   "  Datos persistidos : $DATA_DIR"
 printf '%s\n'   "  Comandos en       : $CHAIN_BIN_DIR"
 printf '%s\n'   "  Node.js usado     : $NODE_VER_DISPLAY ($NODE_BIN)"
 printf '%s\n'   "  Auto-minado       : $mine_desc"
+printf '%s\n'   "  Directorio web    : $API_URL/"
 printf '\n%s\n' '  Comandos listos para usar:'
-printf '%s\n'   '    chain-menu     -> Abre el menu interactivo (1/2/3/4/0)'
+printf '%s\n'   '    chain-menu     -> Abre el menu interactivo (1/2/3/4/5/0)'
 printf '%s\n'   '    chain-privada  -> Muestra tu clave privada local (NO la compartas nunca)'
 printf '%s\n'   '    chain-publica  -> Muestra tu clave publica, wallet, nodeId y enlaces .chain'
-printf '%s\n'   '                      (opcional: chain-publica mi-enlace.chain)'
+printf '%s\n'   '                      (web publica: chain-publica mi-web.chain'
+printf '%s\n'   '                       o chain-publica mi-web.chain --file mi-pagina.html)'
 printf '%s\n'   '    chain-minar    -> Inicia y muestra el minado en vivo en la terminal'
 printf '%s\n'   '    chain-servicio -> Controla el nodo en segundo plano (enable/disable/start/stop/status)'
 printf '%s\n'   '    chain-nodo     -> Inicia tu nodo en primer plano (logs visibles en consola)'
