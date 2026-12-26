@@ -117,6 +117,19 @@ node index.js dns --dns-port 5353 --gateway-ip 127.0.0.1 --dns-sources http://12
 - **`onion.js` (rotación de circuito y claves efímeras por petición):** los nodos intercambian su clave pública **X25519** firmada con ECDSA en `HELLO`/`PEER_EXCHANGE`. Cada llamada `p2p.onionRequest(...)` construye un circuito aleatorio de hasta **3 saltos** (`Entrada → Intermedio → Salida`) con claves efímeras independientes (`ECDH X25519` + `HKDF-SHA256` + `AES-256-GCM`) que se destruyen al terminar (*forward secrecy*), usando `hopId` distintos en cada salto para que ningún intermediario vea la ruta completa ni el origen.
 - **Dual-stack IPv4/IPv6:** puedes iniciar `p2p` o `relay` con `--host ::` / `--relay-host ::` para aceptar conexiones IPv4 e IPv6 en el mismo puerto, y conectar con URLs `ws://[2001:db8::1]:3001` o `wss://[2001:db8::1]:4400/tunnel` (las IPv6 privadas/loopback siguen bloqueadas fuera de `--local`).
 
+## Extensión de navegador `.chain` (`extension/`) y subdominios multinivel
+
+Para escribir literalmente **`web.chain`**, **`blog.web.chain`** o **`a.b.web.chain`** en Chrome, Edge o Brave sin depender de `invglar.uk`, Cloudflare ni ningún dominio externo:
+
+1. Abre **`chrome://extensions`** (o `edge://extensions`).
+2. Activa **Modo de desarrollador**.
+3. Pulsa **Cargar descomprimida** y selecciona la carpeta **`extension/`** de este repositorio.
+4. Escribe `http://web.chain`, `http://blog.web.chain` o `chain web.chain` en la barra de direcciones (o usa el icono de la extensión para abrir dominios y gestionar tu lista de gateways federados con failover automático).
+
+- **Seguridad:** las páginas `.chain` se renderizan dentro de `<iframe sandbox="">` (sin scripts, sin formularios, sin acceso a cookies ni a la extensión). Las claves privadas de lectura solo se aceptan en gateways `127.0.0.1`/`localhost`.
+- **En móviles / equipos sin extensión:** usa **`node index.js dns --dns-port 53 --dns-host 0.0.0.0 --gateway-ip <IP_DEL_GATEWAY> --dns-sources http://<IP_DEL_GATEWAY>:4002`** y apunta el DNS manual del Wi-Fi a `<IP_DEL_GATEWAY>`. *(Nota: el "DNS privado" de Android exige DoT por puerto 853; el DNS manual de Wi-Fi usa UDP 53 estándar.)*
+- **Resolución directa por cabecera `Host`:** tanto el gateway (`4002`), el relay (`tunnel.js`) y el visor local (`4001`, estrictamente solo lectura para bloquear ataques de *DNS rebinding*) resuelven directamente `Host: web.chain` y `Host: blog.web.chain`.
+
 ## Requisitos mínimos
 
 - 1 vCPU, 256–512 MB de RAM (recomendado 1 GB) y ~100 MB de disco (+ espacio para archivos cifrados).
