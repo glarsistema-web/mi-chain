@@ -25,10 +25,17 @@ const DEFAULT_BASE_GAS = Object.freeze({
   UPDATE_NAME: 300,
   REWARD: 0,
 });
-const DEFAULT_GAS_PRICE = 1;
-const DEFAULT_MINING_REWARD = 10000;
+const DEFAULT_GAS_PRICE = 0.00001;
+const DEFAULT_MINING_REWARD = 2;
+const DEFAULT_BLOCK_INTERVAL_MS = 20 * 60 * 1000; // 1200000 ms (20 minutes)
+const COIN_SCALE = 1e8;
 const DEFAULT_GENESIS_TIMESTAMP = 1700000000000;
 const MAX_BACKWARDS_TIMESTAMP_DRIFT_MS = 60000;
+
+function roundCoins(value) {
+  const rounded = Math.round(value * COIN_SCALE) / COIN_SCALE;
+  return rounded === 0 ? 0 : rounded;
+}
 
 const ADDRESS_REGEX = /^[a-f0-9]{40}$/;
 const CONTENT_HASH_REGEX = /^[a-f0-9]{64}$/;
@@ -304,7 +311,7 @@ function calculateGas(tx, options = {}) {
   const basePayload = buildGasPayload(tx, effectiveGasPrice);
   const byteSize = Buffer.byteLength(stableStringify(basePayload), 'utf8');
   const gas = baseGas + byteSize * gasPerByte;
-  const fee = gas * effectiveGasPrice;
+  const fee = roundCoins(gas * effectiveGasPrice);
 
   return {
     byteSize,
@@ -593,6 +600,9 @@ class Transaction {
       if (typeof this.amount !== 'number' || !Number.isFinite(this.amount) || this.amount <= 0) {
         return { valid: false, reason: 'TRANSFER amount must be a positive finite number' };
       }
+      if (roundCoins(this.amount) !== this.amount) {
+        return { valid: false, reason: 'TRANSFER amount must have at most 8 decimal places' };
+      }
     } else if (
       this.type === TX_TYPES.REGISTER_NAME ||
       this.type === TX_TYPES.UPDATE_NAME
@@ -608,6 +618,19 @@ class Transaction {
       }
       if (!isValidContentHash(this.contentHash)) {
         return { valid: false, reason: `Invalid contentHash: ${this.contentHash}` };
+      }
+      if (
+        this.data &&
+        typeof this.data === 'object' &&
+        !Array.isArray(this.data) &&
+        this.data.publicReadKey !== undefined &&
+        this.data.publicReadKey !== null &&
+        !isValidContentHash(this.data.publicReadKey)
+      ) {
+        return {
+          valid: false,
+          reason: 'Invalid data.publicReadKey: must be a 64-char lowercase hex string',
+        };
       }
     }
 
@@ -868,23 +891,23 @@ function applyTransactionToState(tx, state, blockIndex) {
 
   if (tx.type === TX_TYPES.REWARD) {
     const prev = state.balances.get(tx.to) || 0;
-    const next = prev + tx.amount;
+    const next = roundCoins(prev + tx.amount);
     if (!Number.isFinite(next)) {
       return { ok: false, reason: 'Balance overflow on reward' };
     }
     state.balances.set(tx.to, next);
   } else if (tx.type === TX_TYPES.TRANSFER) {
     const senderBalance = state.balances.get(tx.from) || 0;
-    const totalCost = tx.amount + tx.fee;
+    const totalCost = roundCoins(tx.amount + tx.fee);
     if (!Number.isFinite(totalCost) || senderBalance < totalCost) {
       return {
         ok: false,
         reason: `Insufficient balance for TRANSFER (have ${senderBalance}, need ${totalCost})`,
       };
     }
-    state.balances.set(tx.from, senderBalance - totalCost);
+    state.balances.set(tx.from, roundCoins(senderBalance - totalCost));
     const recipientBalance = state.balances.get(tx.to) || 0;
-    const nextRecipientBalance = recipientBalance + tx.amount;
+    const nextRecipientBalance = roundCoins(recipientBalance + tx.amount);
     if (!Number.isFinite(nextRecipientBalance)) {
       return { ok: false, reason: 'Balance overflow on transfer recipient' };
     }
@@ -900,7 +923,7 @@ function applyTransactionToState(tx, state, blockIndex) {
     if (state.names.has(tx.name)) {
       return { ok: false, reason: `Virtual name '${tx.name}' is already registered` };
     }
-    state.balances.set(tx.from, senderBalance - tx.fee);
+    state.balances.set(tx.from, roundCoins(senderBalance - tx.fee));
     state.names.set(tx.name, {
       name: tx.name,
       contentHash: tx.contentHash,
@@ -927,7 +950,7 @@ function applyTransactionToState(tx, state, blockIndex) {
         reason: `Address '${tx.from}' is not the owner of '${tx.name}'`,
       };
     }
-    state.balances.set(tx.from, senderBalance - tx.fee);
+    state.balances.set(tx.from, roundCoins(senderBalance - tx.fee));
     state.names.set(tx.name, {
       name: tx.name,
       contentHash: tx.contentHash,
@@ -952,6 +975,7 @@ class Blockchain {
     baseGasMap = DEFAULT_BASE_GAS,
     gasPrice = DEFAULT_GAS_PRICE,
     miningReward = DEFAULT_MINING_REWARD,
+    minBlockIntervalMs = DEFAULT_BLOCK_INTERVAL_MS,
     genesisBalances = {},
     genesisTimestamp = DEFAULT_GENESIS_TIMESTAMP,
   } = {}) {
@@ -973,6 +997,9 @@ class Blockchain {
       miningReward < 0
     ) {
       throw new RangeError('miningReward must be a non-negative finite number');
+    }
+    if (!Number.isInteger(minBlockIntervalMs) || minBlockIntervalMs < 0) {
+      throw new RangeError('minBlockIntervalMs must be a non-negative integer');
     }
     if (
       typeof genesisTimestamp !== 'number' ||
@@ -1003,11 +1030,28 @@ class Blockchain {
     this.baseGasMap = normalizeBaseGasMap(baseGasMap);
     this.gasPrice = gasPrice;
     this.miningReward = miningReward;
+    this.minBlockIntervalMs = minBlockIntervalMs;
     this.genesisBalances = Object.freeze(validatedGenesisBalances);
     this.genesisTimestamp = genesisTimestamp;
 
     this.chain = [this.createGenesisBlock()];
     this.pendingTransactions = [];
+  }
+
+  getNextBlockAllowedAt() {
+    const prev = this.getLatestBlock();
+    if (!prev || prev.index === 0 || this.minBlockIntervalMs === 0) {
+      return 0;
+    }
+    return prev.timestamp + this.minBlockIntervalMs;
+  }
+
+  getMsUntilNextBlock(now = Date.now()) {
+    const allowedAt = this.getNextBlockAllowedAt();
+    if (allowedAt === 0) {
+      return 0;
+    }
+    return Math.max(0, allowedAt - now);
   }
 
   _getGasOptions() {
@@ -1287,9 +1331,9 @@ class Blockchain {
         continue;
       }
 
-      const nextFees = totalFees + tx.fee;
+      const nextFees = roundCoins(totalFees + tx.fee);
       const candidateTxs = [...included, tx];
-      const rewardAmount = this.miningReward + nextFees;
+      const rewardAmount = roundCoins(this.miningReward + nextFees);
       if (rewardAmount > 0) {
         candidateTxs.push(
           this._buildRewardTransaction(
@@ -1321,7 +1365,7 @@ class Blockchain {
     }
 
     const finalTransactions = [...included];
-    const finalRewardAmount = this.miningReward + totalFees;
+    const finalRewardAmount = roundCoins(this.miningReward + totalFees);
     if (finalRewardAmount > 0) {
       finalTransactions.push(
         this._buildRewardTransaction(
@@ -1345,6 +1389,19 @@ class Blockchain {
   }
 
   minePendingTransactions(minerAddress) {
+    if (!isValidAddress(minerAddress)) {
+      throw new Error(`Invalid miner address: ${minerAddress}`);
+    }
+    const nextBlockInMs = this.getMsUntilNextBlock(Date.now());
+    if (nextBlockInMs > 0) {
+      const err = new Error(
+        `Cannot mine next block yet; minimum block interval is ${this.minBlockIntervalMs}ms (${nextBlockInMs}ms remaining)`
+      );
+      err.code = 'BLOCK_TOO_SOON';
+      err.nextBlockInMs = nextBlockInMs;
+      throw err;
+    }
+
     const { block, includedIds } = this._preparePendingBlock(minerAddress);
     block.mineBlock(this.difficulty);
 
@@ -1363,6 +1420,23 @@ class Blockchain {
   }
 
   async minePendingTransactionsAsync(minerAddress, options = {}) {
+    if (!isValidAddress(minerAddress)) {
+      throw new Error(`Invalid miner address: ${minerAddress}`);
+    }
+    const nextBlockInMs = this.getMsUntilNextBlock(Date.now());
+    if (nextBlockInMs > 0) {
+      return {
+        mined: false,
+        cancelled: false,
+        staleTip: false,
+        tooSoon: true,
+        nextBlockInMs,
+        hashesTried: 0,
+        durationMs: 0,
+        block: null,
+      };
+    }
+
     const { prevBlock, block, includedIds } = this._preparePendingBlock(minerAddress);
     const result = await block.mineBlockAsync(this.difficulty, options);
 
@@ -1371,6 +1445,8 @@ class Blockchain {
         mined: false,
         cancelled: true,
         staleTip: false,
+        tooSoon: false,
+        nextBlockInMs: 0,
         hashesTried: result.hashesTried,
         durationMs: result.durationMs,
         block: null,
@@ -1382,6 +1458,8 @@ class Blockchain {
         mined: false,
         cancelled: false,
         staleTip: true,
+        tooSoon: false,
+        nextBlockInMs: 0,
         hashesTried: result.hashesTried,
         durationMs: result.durationMs,
         block: null,
@@ -1403,6 +1481,8 @@ class Blockchain {
       mined: true,
       cancelled: false,
       staleTip: false,
+      tooSoon: false,
+      nextBlockInMs: 0,
       hashesTried: result.hashesTried,
       durationMs: result.durationMs,
       block,
@@ -1476,6 +1556,18 @@ class Blockchain {
       }
       if (block.timestamp < prevBlock.timestamp - MAX_BACKWARDS_TIMESTAMP_DRIFT_MS) {
         return { valid: false, reason: 'Block timestamp is too far behind previous block timestamp', nextState: null };
+      }
+      if (
+        this.minBlockIntervalMs > 0 &&
+        prevBlock.index >= 1 &&
+        block.timestamp < prevBlock.timestamp + this.minBlockIntervalMs
+      ) {
+        const earliestAllowed = prevBlock.timestamp + this.minBlockIntervalMs;
+        return {
+          valid: false,
+          reason: `Block timestamp violates minimum block interval (${this.minBlockIntervalMs}ms; earliest allowed ${earliestAllowed}, got ${block.timestamp})`,
+          nextState: null,
+        };
       }
     }
 
@@ -1556,10 +1648,10 @@ class Blockchain {
       if (!applied.ok) {
         return { valid: false, reason: `State transition failed for ${tx.id}: ${applied.reason}`, nextState: null };
       }
-      totalFees += tx.fee;
+      totalFees = roundCoins(totalFees + tx.fee);
     }
 
-    const expectedReward = this.miningReward + totalFees;
+    const expectedReward = roundCoins(this.miningReward + totalFees);
     if (expectedReward > 0) {
       if (rewardTxs.length !== 1) {
         return { valid: false, reason: 'Block must contain exactly one REWARD transaction', nextState: null };
@@ -1761,6 +1853,7 @@ class Blockchain {
       usedTxCount: state.usedTxIds.size,
       chainHeight: this.chain.length,
       difficulty: this.difficulty,
+      minBlockIntervalMs: this.minBlockIntervalMs,
       pendingCount: this.pendingTransactions.length,
     };
   }
@@ -1773,6 +1866,7 @@ class Blockchain {
       baseGasMap: { ...this.baseGasMap },
       gasPrice: this.gasPrice,
       miningReward: this.miningReward,
+      minBlockIntervalMs: this.minBlockIntervalMs,
       genesisBalances: { ...this.genesisBalances },
       genesisTimestamp: this.genesisTimestamp,
       chain: this.chain.map((block) => block.toJSON()),
@@ -1795,6 +1889,10 @@ class Blockchain {
       baseGasMap: options.baseGasMap !== undefined ? options.baseGasMap : data.baseGasMap,
       gasPrice: options.gasPrice !== undefined ? options.gasPrice : data.gasPrice,
       miningReward: options.miningReward !== undefined ? options.miningReward : data.miningReward,
+      minBlockIntervalMs:
+        options.minBlockIntervalMs !== undefined
+          ? options.minBlockIntervalMs
+          : data.minBlockIntervalMs,
       genesisBalances:
         options.genesisBalances !== undefined ? options.genesisBalances : data.genesisBalances,
       genesisTimestamp:
@@ -1829,6 +1927,8 @@ module.exports = {
   DEFAULT_BASE_GAS,
   DEFAULT_GAS_PRICE,
   DEFAULT_MINING_REWARD,
+  DEFAULT_BLOCK_INTERVAL_MS,
+  roundCoins,
   calculateGas,
   calculateMerkleRoot,
   isValidVirtualName,
