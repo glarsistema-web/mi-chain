@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Mi-Chain .chain</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body { width: 340px; margin: 0; padding: 14px; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #e2e8f0; }
+  h1 { margin: 0 0 4px; font-size: 1.05rem; color: #60a5fa; }
+  p { margin: 0 0 10px; font-size: 0.78rem; color: #94a3b8; }
+  form { display: flex; gap: 6px; margin-bottom: 12px; }
+  input { flex: 1; padding: 7px 9px; border-radius: 6px; border: 1px solid #475569; background: #1e293b; color: #f8fafc; font-family: ui-monospace, Consolas, monospace; font-size: 0.82rem; }
+  button { padding: 7px 10px; border: none; border-radius: 6px; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; font-size: 0.8rem; }
+  button:hover { background: #1d4ed8; }
+  button.del { background: #7f1d1d; padding: 4px 8px; font-size: 0.74rem; }
+  h2 { margin: 10px 0 6px; font-size: 0.82rem; text-transform: uppercase; letter-spacing: 0.04em; color: #cbd5e1; }
+  ul { list-style: none; padding: 0; margin: 0 0 10px; }
+  li { display: flex; justify-content: space-between; align-items: center; gap: 6px; background: #1e293b; border: 1px solid #334155; border-radius: 6px; padding: 6px 8px; margin-bottom: 6px; font-family: ui-monospace, Consolas, monospace; font-size: 0.74rem; }
+  .msg { font-size: 0.76rem; color: #6ee7b7; min-height: 16px; }
+  .err { color: #fca5a5; }
+</style>
+</head>
+<body>
+  <h1>Mi-Chain &middot; Navegador .chain</h1>
+  <p>Resuelve <strong>web.chain</strong> y <strong>sub.web.chain</strong> sin depender de DNS externos ni Cloudflare.</p>
+
+  <form id="openForm">
+    <input id="openInput" type="text" placeholder="web.chain o blog.web.chain" autocomplete="off">
+    <button type="submit">Abrir</button>
+  </form>
+
+  <h2>Gateways federados</h2>
+  <ul id="gwList"></ul>
+
+  <form id="addGwForm">
+    <input id="gwInput" type="text" placeholder="https://tu-relay.com" autocomplete="off">
+    <button type="submit">Agregar</button>
+  </form>
+
+  <div id="msg" class="msg"></div>
+<script src="popup.js"></script>
+</body>
+</html>
