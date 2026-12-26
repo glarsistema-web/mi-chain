@@ -637,6 +637,11 @@ for fname in $FILES; do
   fi
 done
 
+if [ -x "$CHAIN_BIN_DIR/chain-servicio" ] && [ "$NO_START_FLAG" -eq 0 ]; then
+  printf '%s\n' '[INFO] Deteniendo nodo anterior para aplicar la actualizacion...'
+  "$CHAIN_BIN_DIR/chain-servicio" stop >/dev/null 2>&1 || true
+fi
+
 for fname in $FILES; do
   cp -f "$stage_app/$fname" "$APP_DIR/$fname"
 done
@@ -701,7 +706,7 @@ printf '%s\n'   "  Datos persistidos : $DATA_DIR"
 printf '%s\n'   "  Comandos en       : $CHAIN_BIN_DIR"
 printf '%s\n'   "  Node.js usado     : $NODE_VER_DISPLAY ($NODE_BIN)"
 printf '%s\n'   "  Auto-minado       : $mine_desc"
-printf '%s\n'   "  Directorio web    : $API_URL/"
+printf '%s\n'   "  Directorio web    : $API_URL/ (solo en tu equipo, NO expuesto a Internet)"
 printf '\n%s\n' '  Comandos listos para usar:'
 printf '%s\n'   '    chain-menu     -> Abre el menu interactivo (1/2/3/4/5/0)'
 printf '%s\n'   '    chain-privada  -> Muestra tu clave privada local (NO la compartas nunca)'
