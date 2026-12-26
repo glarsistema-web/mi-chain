@@ -29,23 +29,36 @@ Ejemplo en Linux/macOS con bootstrap:
 CHAIN_BOOTSTRAP="ws://IP_DEL_BOOTSTRAP:3001" sh -c "$(curl -fsSL https://raw.githubusercontent.com/glarsistema-web/mi-chain/main/install.sh)"
 ```
 
+## Reglas de red (por defecto)
+
+- **Recompensa por bloque:** **`2` tokens** por bloque minado.
+- **Intervalo mínimo entre bloques:** **20 minutos** (`1,200,000 ms`; el bloque `#1` tras el génesis puede minarse de inmediato para arrancar la red).
+- **Gas por byte:** `gasPrice = 0.00001` con precisión exacta de 8 decimales (un bloque de `2` tokens alcanza para ~35 registros de dominio `.chain`).
+- **Transacciones entre bloques:** si publicas o transfieres durante la espera de 20 minutos, la transacción entra al mempool (HTTP `202`), se difunde de inmediato a todos los peers y se confirma en el siguiente bloque.
+
 ## Menú interactivo y comandos
 
-Al finalizar la instalación, el nodo arranca silenciosamente en segundo plano con minería ligera continua (`--mine-loop --mine-interval-ms 3000`) y reconexión automática. Puedes abrir el menú en cualquier momento con `chain-menu`:
+Al finalizar la instalación, el nodo arranca silenciosamente en segundo plano con minería ligera continua (`--block-interval-ms 1200000 --mine-interval-ms 1200000`) y reconexión automática. Puedes abrir el menú en cualquier momento con `chain-menu`:
 
 - **`1`** — Ver **clave privada** local (`chain-privada`). *Nunca la compartas ni la subas a Internet.*
-- **`2`** — Ver **clave pública**, dirección wallet, `nodeId` y registrar/renombrar tu enlace **`.chain`** (`chain-publica` o `chain-publica mi-enlace.chain`).
+- **`2`** — Ver **clave pública**, dirección wallet, `nodeId` y publicar/actualizar tu enlace **`.chain`** público (`chain-publica mi-web.chain` o `chain-publica mi-web.chain --file mi-pagina.html`; agrega `--private` si quieres que requiera clave `?key=`).
 - **`3`** — Ver y controlar el **proceso de minado** en vivo (`chain-minar`).
 - **`4`** — Controlar el **servicio en segundo plano** e inicio automático al encender el equipo (`chain-servicio`).
+- **`5`** — Ver el **directorio web local** (`http://127.0.0.1:4001/`) con las páginas `.chain` públicas de la red.
 - **`0`** — Salir del menú (el nodo sigue trabajando en segundo plano).
 
-## Visor local aislado
+## Portal web local y páginas `.chain` públicas vs privadas
 
 La API y el visor solo escuchan en `127.0.0.1` (nunca se exponen a Internet):
 
-- Estado del nodo: `http://127.0.0.1:4001/status`
-- Peers y latencia RTT: `http://127.0.0.1:4001/peers`
-- Visor aislado (CSP estricta + `sandbox` + `nosniff`): `http://127.0.0.1:4001/ver/mi-enlace.chain?key=CLAVE_HEX`
+- **Directorio web local (sin JavaScript, CSP estricta):** `http://127.0.0.1:4001/`
+  - Muestra estado del nodo, latencia RTT de los peers (sin IPs), cuenta regresiva para el próximo bloque y la lista en vivo de páginas `.chain`.
+- **Páginas `.chain` públicas (visibles entre todos los nodos sin exponer IPs):**
+  - Se siguen cifrando con AES-256-GCM en chunks replicados por la red, y se abren directamente en `http://127.0.0.1:4001/ver/mi-web.chain` **sin pegar `?key=`**.
+  - Renderizan en `sandbox` con CSP estricta (`script-src 'none'; connect-src 'none'; form-action 'none'`), evitando que una página ajena ejecute JS o acceda a tu PC.
+- **Páginas `.chain` privadas (`--private`):**
+  - Solo se abren con su clave secreta fuera de banda: `http://127.0.0.1:4001/ver/mi-doc.chain?key=CLAVE_HEX`.
+- Estado JSON: `http://127.0.0.1:4001/status` | Peers RTT: `http://127.0.0.1:4001/peers`
 
 ## Requisitos mínimos
 
