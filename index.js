@@ -2789,7 +2789,8 @@ async function runNodeMode(config) {
 
   await p2p.start();
   writePidFile(config.dataDir);
-  console.log(`[NODE] P2P escuchando en ws://${p2p.host}:${p2p.port} (localMode=${p2p.localMode}, region=${p2p.region || 'n/a'})`);
+  const p2pScope = p2p.host === '127.0.0.1' ? 'interno (NO expuesto a Internet/Wi-Fi)' : `red (${p2p.host})`;
+  console.log(`[NODE] P2P ${p2pScope} en ws://${p2p.host}:${p2p.port} (localMode=${p2p.localMode}, region=${p2p.region || 'n/a'})`);
   console.log(`[NODE] Node ID: ${p2p.nodeId}`);
   console.log(`[NODE] Wallet:  ${wallet.address}`);
   console.log(`[NODE] Reglas:  ${formatCoins(blockchain.miningReward)} tokens/bloque | intervalo minimo: ${formatIntervalMinutes(blockchain.minBlockIntervalMs)}`);
@@ -2805,7 +2806,7 @@ async function runNodeMode(config) {
         resolve();
       });
     });
-    console.log(`[API] Portal/Control aislado escuchando en http://127.0.0.1:${config.apiPort}/`);
+    console.log(`[API] Portal/Visor interno (solo este equipo, NO expuesto a Internet): http://127.0.0.1:${config.apiPort}/`);
   }
 
   let shuttingDown = false;
