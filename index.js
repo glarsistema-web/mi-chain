@@ -25,6 +25,8 @@ const {
   isValidVirtualName,
 } = require('./blockchain');
 const { P2PNode } = require('./p2p');
+const { TunnelRelayServer, TunnelClient } = require('./tunnel');
+const { ChainDnsServer } = require('./dns');
 
 const MAX_API_BODY_BYTES = 1 * 1024 * 1024;
 const HASH64_RE = /^[a-f0-9]{64}$/;
@@ -40,6 +42,8 @@ const POSITIONAL_MODES = Object.freeze({
   minar: 'minar',
   menu: 'menu',
   gateway: 'gateway',
+  relay: 'relay',
+  dns: 'dns',
   nodo: 'node',
   demo: 'demo',
 });
@@ -234,6 +238,29 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
   const effectiveApiPort = gatewayOnly ? 0 : apiPort;
   const effectiveMineLoop = gatewayOnly ? false : mineLoop;
 
+  const tunnelRelaysRaw = String(pick('tunnel-relays', 'TUNNEL_RELAYS') || '');
+  const tunnelRelays = tunnelRelaysRaw
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+  const relayPort = parseInteger(pick('relay-port', 'RELAY_PORT'), 4400, 'relay-port');
+  const relayHost = String(pick('relay-host', 'RELAY_HOST') || '127.0.0.1').trim();
+  const relayDomainRaw = pick('relay-domain', 'RELAY_DOMAIN');
+  const relayDomain = relayDomainRaw ? String(relayDomainRaw).trim().toLowerCase().replace(/\.+$/, '') : null;
+  const tlsKeyPath = pick('tls-key', 'TLS_KEY') ? path.resolve(String(pick('tls-key', 'TLS_KEY'))) : null;
+  const tlsCertPath = pick('tls-cert', 'TLS_CERT') ? path.resolve(String(pick('tls-cert', 'TLS_CERT'))) : null;
+
+  const dnsPort = parseInteger(pick('dns-port', 'DNS_PORT'), 5353, 'dns-port');
+  const dnsHost = String(pick('dns-host', 'DNS_HOST') || '127.0.0.1').trim();
+  const gatewayIp = String(pick('gateway-ip', 'GATEWAY_IP') || '127.0.0.1').trim();
+  const upstreamDnsRaw = pick('upstream-dns', 'UPSTREAM_DNS');
+  const upstreamDns = upstreamDnsRaw ? String(upstreamDnsRaw).trim() : null;
+  const dnsSourcesRaw = String(pick('dns-sources', 'DNS_SOURCES') || '');
+  const dnsSources = dnsSourcesRaw
+    .split(',')
+    .map((u) => u.trim())
+    .filter(Boolean);
+
   const api = String(flags.api || env.API || `http://127.0.0.1:${apiPort > 0 ? apiPort : 4001}`);
   const file = flags.file || null;
   const posName = posMode === 'publica' && positional[1] ? positional[1] : null;
@@ -265,6 +292,17 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
     gatewayHost,
     gatewayDomain,
     publicGatewayUrl,
+    tunnelRelays,
+    relayPort,
+    relayHost,
+    relayDomain,
+    tlsKeyPath,
+    tlsCertPath,
+    dnsPort,
+    dnsHost,
+    gatewayIp,
+    upstreamDns,
+    dnsSources,
     peers,
     dataDir,
     difficulty,
@@ -3145,6 +3183,12 @@ async function runNodeMode(config) {
     console.log(`[API] Portal/Visor interno (solo este equipo, NO expuesto a Internet): http://127.0.0.1:${config.apiPort}/`);
   }
 
+  if (config.tunnelRelays && config.tunnelRelays.length > 0 && !(config.gatewayPort > 0)) {
+    throw new Error(
+      'Cannot start --tunnel-relays without --gateway-port (or --mode gateway). Private control API 4001 is never tunneled.'
+    );
+  }
+
   let gatewayServer = null;
   if (config.gatewayPort > 0) {
     gatewayServer = createGatewayServer({ config, storage, blockchain, p2p });
@@ -3162,6 +3206,19 @@ async function runNodeMode(config) {
     if (config.publicGatewayUrl) {
       console.log(`[GATEWAY] URL anunciada por GATEWAY_EXCHANGE: ${config.publicGatewayUrl}`);
     }
+  }
+
+  let tunnelClient = null;
+  if (config.tunnelRelays && config.tunnelRelays.length > 0 && config.gatewayPort > 0) {
+    tunnelClient = new TunnelClient({
+      wallet,
+      relays: config.tunnelRelays,
+      localGatewayPort: config.gatewayPort,
+      region: config.region || null,
+      localMode: Boolean(config.localMode),
+    });
+    await tunnelClient.start();
+    console.log(`[TUNNEL] Cliente saliente conectado a ${config.tunnelRelays.length} relay(s) -> 127.0.0.1:${config.gatewayPort}`);
   }
 
   let shuttingDown = false;
@@ -3255,6 +3312,9 @@ async function runNodeMode(config) {
     } catch (_err) {
       // Ignore save error during shutdown
     }
+    if (tunnelClient) {
+      await tunnelClient.stop();
+    }
     if (gatewayServer) {
       await new Promise((resolve) => gatewayServer.close(() => resolve()));
     }
@@ -3279,9 +3339,126 @@ async function runGatewayMode(config) {
     gatewayPort: config.gatewayPort > 0 ? config.gatewayPort : 4002,
   };
   console.log('[GATEWAY] Iniciando en modo federado SOLO LECTURA (sin API privada, sin mineria).');
-  console.log(`[GATEWAY] Sugerencia Cloudflare Tunnel (SOLO puerto del gateway, NUNCA 4001):`);
-  console.log(`          cloudflared tunnel --url http://127.0.0.1:${gwConfig.gatewayPort}`);
+  if (gwConfig.tunnelRelays && gwConfig.tunnelRelays.length > 0) {
+    console.log(`[GATEWAY] Tunel inverso propio activo hacia: ${gwConfig.tunnelRelays.join(', ')}`);
+  } else {
+    console.log('[GATEWAY] Sugerencia de tunel (SOLO puerto del gateway, NUNCA 4001):');
+    console.log(`          node index.js gateway --tunnel-relays wss://<tu-relay>/tunnel`);
+    console.log(`          (o cloudflared tunnel --url http://127.0.0.1:${gwConfig.gatewayPort})`);
+  }
   await runNodeMode(gwConfig);
+}
+
+async function runRelayMode(config) {
+  const relay = new TunnelRelayServer({
+    host: config.relayHost,
+    port: config.relayPort,
+    relayDomain: config.relayDomain,
+    region: config.region || null,
+    localMode: Boolean(config.localMode),
+    tlsKeyPath: config.tlsKeyPath,
+    tlsCertPath: config.tlsCertPath,
+  });
+
+  await relay.start();
+  const scheme = config.tlsKeyPath && config.tlsCertPath ? 'wss' : 'ws';
+  const httpScheme = config.tlsKeyPath && config.tlsCertPath ? 'https' : 'http';
+  console.log('\n============================================================');
+  console.log('       MI-CHAIN - RELAY DE TUNEL INVERSO (SOLO LECTURA)');
+  console.log('============================================================');
+  console.log(`HTTP publico: ${httpScheme}://${config.relayHost}:${relay.port}/`);
+  console.log(`WS tuneles:   ${scheme}://${config.relayHost}:${relay.port}/tunnel`);
+  if (config.relayDomain) {
+    console.log(`Dominio base: *.${config.relayDomain}`);
+  }
+  console.log('Sin wallet.json, sin mineria y sin API privada.');
+  console.log('------------------------------------------------------------');
+  console.log('Conecta un nodo domestico sin abrir puertos en el router:');
+  console.log(`  node index.js gateway --tunnel-relays ${scheme}://<tu-relay>:${relay.port}/tunnel${config.localMode ? ' --local' : ''}`);
+  console.log('============================================================\n');
+
+  let closing = false;
+  const shutdown = async (signal) => {
+    if (closing) return;
+    closing = true;
+    console.log(`\n[RELAY] Recibido ${signal}, cerrando...`);
+    await relay.stop();
+    process.exit(0);
+  };
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+function readChainReadOnly(config, dataDir) {
+  const minBlockIntervalMs = config.blockIntervalMs !== undefined
+    ? config.blockIntervalMs
+    : DEFAULT_BLOCK_INTERVAL_MS;
+  const chainPath = path.join(dataDir, 'chain.json');
+  if (!fs.existsSync(chainPath)) {
+    return new Blockchain({
+      difficulty: config.difficulty,
+      maxBlockSize: config.maxBlockSize,
+      minBlockIntervalMs,
+    });
+  }
+  assertNoSymlinkPath(dataDir);
+  const realDir = fs.realpathSync(dataDir);
+  const realChainPath = path.join(realDir, 'chain.json');
+  assertNoSymlinkPath(realChainPath, realDir);
+  const parsed = JSON.parse(fs.readFileSync(realChainPath, 'utf8'));
+  return Blockchain.fromJSON(parsed, {
+    difficulty: config.difficulty,
+    maxBlockSize: config.maxBlockSize,
+    minBlockIntervalMs: Number.isInteger(parsed.minBlockIntervalMs) ? parsed.minBlockIntervalMs : minBlockIntervalMs,
+    validate: true,
+  });
+}
+
+async function runDnsMode(config) {
+  let blockchain = null;
+  let gatewayUrls = [];
+
+  if (config.dnsSources && config.dnsSources.length > 0) {
+    gatewayUrls = config.dnsSources;
+  } else {
+    blockchain = readChainReadOnly(config, config.dataDir);
+  }
+
+  const dnsServer = new ChainDnsServer({
+    host: config.dnsHost,
+    port: config.dnsPort,
+    defaultGatewayIp: config.gatewayIp,
+    blockchain,
+    gatewayUrls,
+    upstreamDns: config.upstreamDns,
+  });
+
+  await dnsServer.start();
+  console.log('\n============================================================');
+  console.log('        MI-CHAIN - SERVIDOR DNS UDP .CHAIN (RFC 1035)');
+  console.log('============================================================');
+  console.log(`Escuchando:   udp://${config.dnsHost}:${dnsServer.port}`);
+  console.log(`Gateway IP:   ${config.gatewayIp}`);
+  console.log(`Fuente:       ${gatewayUrls.length > 0 ? gatewayUrls.join(', ') : `chain.json local (solo lectura, altura #${blockchain.getLatestBlock().index})`}`);
+  console.log(`Upstream DNS: ${config.upstreamDns || '(ninguno; no-.chain devuelve REFUSED)'}`);
+  console.log('------------------------------------------------------------');
+  console.log('Pruebas rapidas:');
+  console.log(`  nslookup -port=${dnsServer.port} web.chain ${config.dnsHost}`);
+  console.log(`  nslookup -port=${dnsServer.port} -type=TXT web.chain ${config.dnsHost}`);
+  console.log(`  dig @${config.dnsHost} -p ${dnsServer.port} web.chain A`);
+  console.log(`  dig @${config.dnsHost} -p ${dnsServer.port} web.chain TXT`);
+  console.log('============================================================\n');
+
+  let closing = false;
+  const shutdown = async (signal) => {
+    if (closing) return;
+    closing = true;
+    console.log(`\n[DNS] Recibido ${signal}, cerrando...`);
+    await dnsServer.stop();
+    process.exit(0);
+  };
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
 }
 
 async function main() {
@@ -3289,6 +3466,14 @@ async function main() {
 
   if (config.mode === 'demo') {
     await runDemo(config);
+    return;
+  }
+  if (config.mode === 'relay') {
+    await runRelayMode(config);
+    return;
+  }
+  if (config.mode === 'dns') {
+    await runDnsMode(config);
     return;
   }
   if (config.mode === 'gateway') {
@@ -3318,6 +3503,8 @@ module.exports = {
   runClientMode,
   runMenuMode,
   runGatewayMode,
+  runRelayMode,
+  runDnsMode,
   loadOrCreateWallet,
   loadOrCreateBlockchain,
   saveBlockchain,
