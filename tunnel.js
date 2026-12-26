@@ -258,20 +258,34 @@ function isAuthorizedRelayUrl(urlStr, { localMode = false } = {}) {
   if (!schemeMatch) return null;
 
   const rawAuthority = schemeMatch[2];
-  if (rawAuthority.includes('@') || rawAuthority.includes('[') || rawAuthority.includes(']')) {
+  if (rawAuthority.includes('@')) {
     return null;
   }
 
-  const colonIdx = rawAuthority.indexOf(':');
   let rawHost = rawAuthority;
   let rawPort = '';
-  if (colonIdx !== -1) {
-    if (rawAuthority.indexOf(':', colonIdx + 1) !== -1) return null;
-    rawHost = rawAuthority.slice(0, colonIdx);
-    rawPort = rawAuthority.slice(colonIdx + 1);
-    if (!/^\d+$/.test(rawPort)) return null;
-    const pNum = Number(rawPort);
-    if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) return null;
+  if (rawAuthority.startsWith('[')) {
+    const closeIdx = rawAuthority.indexOf(']');
+    if (closeIdx === -1) return null;
+    rawHost = rawAuthority.slice(0, closeIdx + 1);
+    const after = rawAuthority.slice(closeIdx + 1);
+    if (after) {
+      if (!after.startsWith(':')) return null;
+      rawPort = after.slice(1);
+      if (!/^\d+$/.test(rawPort)) return null;
+      const pNum = Number(rawPort);
+      if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) return null;
+    }
+  } else {
+    const colonIdx = rawAuthority.indexOf(':');
+    if (colonIdx !== -1) {
+      if (rawAuthority.indexOf(':', colonIdx + 1) !== -1) return null;
+      rawHost = rawAuthority.slice(0, colonIdx);
+      rawPort = rawAuthority.slice(colonIdx + 1);
+      if (!/^\d+$/.test(rawPort)) return null;
+      const pNum = Number(rawPort);
+      if (!Number.isInteger(pNum) || pNum < 1 || pNum > 65535) return null;
+    }
   }
 
   const rawHostLower = rawHost.toLowerCase().replace(/\.+$/, '');
@@ -298,12 +312,19 @@ function isAuthorizedRelayUrl(urlStr, { localMode = false } = {}) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   }
 
-  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
-  if (!host || host.includes(':') || host.startsWith('[') || host.includes('..')) return null;
-  if (!IPV4_STRICT_RE.test(host) && !SAFE_HOST_RE.test(host)) return null;
-  if (!IPV4_STRICT_RE.test(host) && DISGUISED_NUMERIC_HOST_RE.test(host)) return null;
+  const rawParsedHost = parsed.hostname.toLowerCase();
+  const isBracketedV6 = rawParsedHost.startsWith('[') && rawParsedHost.endsWith(']');
+  const host = (isBracketedV6 ? rawParsedHost.slice(1, -1) : rawParsedHost).replace(/\.+$/, '');
+  if (!host || host.includes('..')) return null;
+  if (isBracketedV6) {
+    if (!host.includes(':')) return null;
+  } else {
+    if (host.includes(':')) return null;
+    if (!IPV4_STRICT_RE.test(host) && !SAFE_HOST_RE.test(host)) return null;
+    if (!IPV4_STRICT_RE.test(host) && DISGUISED_NUMERIC_HOST_RE.test(host)) return null;
+  }
 
-  const isLoopback = host === '127.0.0.1' || host === 'localhost';
+  const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
   if (parsed.protocol === 'wss:') {
     if (!localMode && isPrivateOrLocalHost(host)) {
       return null;
@@ -1387,7 +1408,7 @@ class TunnelRelayServer extends EventEmitter {
       };
       this.server.once('error', onError);
       this.server.once('listening', onListening);
-      this.server.listen({ port: this.port, host: this.host });
+      this.server.listen({ port: this.port, host: this.host, ipv6Only: this.host === '::' ? false : undefined });
     });
 
     this.server.on('error', (err) => {
@@ -1781,12 +1802,16 @@ class TunnelClient extends EventEmitter {
     conn.buffer = Buffer.alloc(0);
     conn.fragState = null;
 
+    const rawHostname = parsed.hostname;
+    const isBracketedV6 = rawHostname.startsWith('[') && rawHostname.endsWith(']');
+    const reqHostname = isBracketedV6 ? rawHostname.slice(1, -1) : rawHostname;
+
     const req = transport.request({
-      hostname: parsed.hostname,
+      hostname: reqHostname,
       port,
       path: parsed.pathname || '/tunnel',
       method: 'GET',
-      family: 4,
+      family: isBracketedV6 ? 6 : 4,
       headers: {
         Host: parsed.host,
         Connection: 'Upgrade',
