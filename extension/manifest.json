@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "Mi-Chain .chain Browser",
+  "version": "1.0.0",
+  "description": "Abre dominios y subdominios *.chain (web.chain, blog.web.chain) directamente desde tu nodo o gateways federados sin depender de dominios DNS externos.",
+  "permissions": [
+    "webNavigation",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
+  ],
+  "omnibox": {
+    "keyword": "chain"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Mi-Chain .chain",
+    "default_popup": "popup.html"
+  },
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src http://127.0.0.1:* http://localhost:* https:; object-src 'none';"
+  }
+}
