@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mi-Chain Visor .chain</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font-family: system-ui, -apple-system, sans-serif; background: #0b1120; color: #e2e8f0; display: flex; flex-direction: column; }
+  header { background: #1e293b; border-bottom: 1px solid #334155; padding: 10px 14px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  .brand { font-weight: 700; color: #60a5fa; font-size: 0.95rem; }
+  .addr { display: flex; flex: 1; min-width: 220px; gap: 6px; }
+  input[type="text"] { flex: 1; padding: 7px 10px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: #f8fafc; font-family: ui-monospace, Consolas, monospace; font-size: 0.88rem; }
+  button { padding: 7px 12px; border: none; border-radius: 6px; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; font-size: 0.84rem; }
+  button:hover { background: #1d4ed8; }
+  button.sec { background: #334155; }
+  button.sec:hover { background: #475569; }
+  .meta { background: #0f172a; border-bottom: 1px solid #1e293b; padding: 6px 14px; font-size: 0.78rem; color: #94a3b8; display: flex; flex-wrap: wrap; gap: 14px; }
+  .meta code { color: #cbd5e1; }
+  .status { padding: 28px; text-align: center; color: #cbd5e1; }
+  .err { color: #fca5a5; }
+  .keybox { max-width: 520px; margin: 16px auto 0; display: none; gap: 8px; }
+  .keybox.visible { display: flex; }
+  iframe { flex: 1; width: 100%; border: none; background: #ffffff; display: none; }
+  iframe.visible { display: block; }
+  pre { flex: 1; margin: 0; padding: 18px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, Consolas, monospace; font-size: 0.88rem; display: none; }
+  pre.visible { display: block; }
+</style>
+</head>
+<body>
+<header>
+  <span class="brand">.chain</span>
+  <form id="navForm" class="addr">
+    <input id="domainInput" type="text" placeholder="web.chain o blog.web.chain" autocomplete="off">
+    <button type="submit">Ir</button>
+    <button id="retryBtn" type="button" class="sec">Otro gateway</button>
+  </form>
+</header>
+<div class="meta">
+  <span>Dominio: <code id="metaDomain">-</code></span>
+  <span>Bloque: <code id="metaBlock">-</code></span>
+  <span>Gateway: <code id="metaGateway">-</code></span>
+  <span>SHA-256: <code id="metaHash">-</code></span>
+</div>
+<div id="statusBox" class="status">
+  <div id="statusText">Cargando dominio .chain...</div>
+  <form id="keyForm" class="keybox">
+    <input id="keyInput" type="text" placeholder="Clave privada de lectura (64 hex, solo gateway local)" autocomplete="off">
+    <button type="submit">Descifrar local</button>
+  </form>
+</div>
+<iframe id="sandboxFrame" sandbox="" referrerpolicy="no-referrer" title="Contenido .chain aislado"></iframe>
+<pre id="plainView"></pre>
+<script src="viewer.js"></script>
+</body>
+</html>
