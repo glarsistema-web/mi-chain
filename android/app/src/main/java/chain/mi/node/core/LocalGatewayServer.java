@@ -276,8 +276,12 @@ public final class LocalGatewayServer {
             for (Map<String, Object> d : pub) {
                 String n = esc(String.valueOf(d.get("name")));
                 String blk = esc(String.valueOf(d.get("blockIndex")));
+                String rawName = String.valueOf(d.get("name"));
+                String baseName = rawName.endsWith(".chain") ? rawName.substring(0, rawName.length() - 6) : rawName;
+                String cmd = esc("chain-publica " + rawName + " --file \"$env:USERPROFILE\\Desktop\\" + baseName + ".html\"");
                 domainRows.append("<tr><td><strong>").append(n).append("</strong><div class=\"sub\">http://")
-                        .append(n).append("</div></td><td>#").append(blk)
+                        .append(n).append(" &middot; /ver/").append(n).append("</div>")
+                        .append("<div class=\"sub mono\">").append(cmd).append("</div></td><td>#").append(blk)
                         .append("</td><td><a class=\"btn\" href=\"/ver/").append(n).append("\">Abrir</a></td></tr>");
             }
         }
@@ -305,7 +309,7 @@ public final class LocalGatewayServer {
         String modeText = "full".equals(mode.effectiveMode) ? "COMPLETO" : "LIGERO";
         return "<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.2</title>"
+                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.3</title>"
                 + "<style>:root{color-scheme:dark}*{box-sizing:border-box}"
                 + "body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;font-size:15px;line-height:1.4}"
                 + ".w{max-width:680px;margin:0 auto;padding:16px 14px 30px}"
@@ -325,7 +329,7 @@ public final class LocalGatewayServer {
                 + ".btn{display:inline-block;padding:6px 12px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;font-size:.84rem;font-weight:600}"
                 + ".muted{color:#64748b;font-size:.86rem}</style></head><body><div class=\"w\">"
                 + "<h1>Mi-Chain &middot; Nodo Android</h1>"
-                + "<p class=\"lead\">v1.0.2 &middot; VPN DNS .chain &middot; nodo mas actual + menor RTT</p>"
+                + "<p class=\"lead\">v1.0.3 &middot; VPN DNS .chain &middot; mis rutas + comandos de publicacion</p>"
                 + "<div class=\"g\">"
                 + "<div class=\"c\"><div class=\"k\">Modo</div><div class=\"v\">" + esc(modeText) + "</div><div class=\"sub\">" + esc(mode.reason) + "</div></div>"
                 + "<div class=\"c\"><div class=\"k\">Peers</div><div class=\"v\">" + esc(String.valueOf(st.get("peerCount"))) + "</div><div class=\"sub\">Red P2P</div></div>"

@@ -1142,6 +1142,20 @@ public final class P2PNodeEngine {
             }
         }
 
+        List<Map<String, Object>> pubRaw = chain.listPublicDomains();
+        List<Object> pubList = new ArrayList<>(pubRaw.size());
+        for (Map<String, Object> rec : pubRaw) {
+            Map<String, Object> item = JsonCodec.obj();
+            item.put("name", JsonCodec.getString(rec, "name", ""));
+            item.put("blockIndex", JsonCodec.getLong(rec, "blockIndex", 0L));
+            item.put("contentHash", JsonCodec.getString(rec, "contentHash", ""));
+            String title = JsonCodec.getString(rec, "title", null);
+            if (title != null) item.put("title", title);
+            item.put("isPublic", JsonCodec.getBoolean(rec, "isPublic", false));
+            pubList.add(item);
+        }
+        pubList.sort(Comparator.comparing(o -> JsonCodec.getString((Map<String, Object>) o, "name", "")));
+
         Map<String, Object> s = JsonCodec.obj();
         s.put("nodeId", wallet.nodeId);
         s.put("walletAddress", wallet.address);
@@ -1161,7 +1175,8 @@ public final class P2PNodeEngine {
         s.put("peers", peerSummaries);
         s.put("blocksMined", blocksMinedCount);
         s.put("cacheBytes", (long) chain.getChunkCacheBytes());
-        s.put("publicDomainCount", (long) chain.listPublicDomains().size());
+        s.put("publicDomainCount", (long) pubList.size());
+        s.put("publicDomains", pubList);
         s.put("bootstrapTargets", new ArrayList<Object>(bootstrapEndpoints));
         s.put("rejectedTargets", new ArrayList<Object>(rejectedTargets));
         s.put("recentBlocks", new ArrayList<Object>(chain.getRecentBlocksSummary(8)));

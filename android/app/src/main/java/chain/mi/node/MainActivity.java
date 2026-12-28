@@ -49,6 +49,8 @@ public final class MainActivity extends Activity {
     private TextView statsText;
     private TextView diagText;
     private TextView blocksText;
+    private LinearLayout routesContainer;
+    private String lastRoutesSignature = "";
     private TextView walletText;
     private TextView privateKeyText;
     private EditText bootstrapInput;
@@ -111,7 +113,7 @@ public final class MainActivity extends Activity {
         scroll.addView(root);
 
         root.addView(label("Mi-Chain · Nodo & VPN .chain", 22, "#f8fafc", true));
-        root.addView(label("v1.0.2 · DNS local sin root · 2 tokens / 20 min", 13, "#94a3b8", false));
+        root.addView(label("v1.0.3 · DNS local sin root · 2 tokens / 20 min", 13, "#94a3b8", false));
 
         // Status & mining countdown card
         LinearLayout statusCard = card();
@@ -157,6 +159,14 @@ public final class MainActivity extends Activity {
         openCard.addView(label("Importante: desactiva 'DNS privado' en Ajustes -> Red de Android para que Chrome/Firefox usen .chain.",
                 11, "#94a3b8", false));
         root.addView(openCard);
+
+        // My .chain routes card (shows URLs, block#, contentHash, and copyable PC publish command)
+        LinearLayout routesCard = card();
+        routesCard.addView(label("MIS RUTAS .CHAIN (VERIFICADAS EN RED)", 11, "#94a3b8", true));
+        routesContainer = new LinearLayout(this);
+        routesContainer.setOrientation(LinearLayout.VERTICAL);
+        routesCard.addView(routesContainer);
+        root.addView(routesCard);
 
         // Config card
         LinearLayout cfgCard = card();
@@ -294,6 +304,7 @@ public final class MainActivity extends Activity {
             statsText.setText("Pulsa 'Conectar / Aplicar y Reconectar' para iniciar el nodo y resolver http://*.chain.");
             diagText.setText("Sin conexion activa.");
             blocksText.setText("Secuencia: esperando inicio.");
+            renderRoutes(null);
             return;
         }
         Map<String, Object> snap = MiChainVpnService.activeSnapshot;
@@ -348,6 +359,122 @@ public final class MainActivity extends Activity {
             }
         }
         blocksText.setText(bs.toString());
+        renderRoutes((List<Object>) snap.get("publicDomains"));
+    }
+
+    @SuppressWarnings("unchecked")
+    private void renderRoutes(List<Object> domains) {
+        if (routesContainer == null) return;
+        StringBuilder sig = new StringBuilder();
+        if (domains != null) {
+            for (Object o : domains) {
+                if (!(o instanceof Map)) continue;
+                Map<String, Object> d = (Map<String, Object>) o;
+                sig.append(d.get("name")).append(':').append(d.get("blockIndex"))
+                        .append(':').append(d.get("contentHash")).append('|');
+            }
+        }
+        String newSig = sig.toString();
+        if (newSig.equals(lastRoutesSignature) && routesContainer.getChildCount() > 0) {
+            return;
+        }
+        lastRoutesSignature = newSig;
+        routesContainer.removeAllViews();
+
+        if (domains == null || domains.isEmpty()) {
+            routesContainer.addView(label(
+                    "Sin rutas .chain cacheadas todavia. Conecta a tu PC para descubrirlas, o crea una nueva desde la PC:",
+                    12, "#94a3b8", false));
+            Button sampleBtn = button("Copiar comando para nueva ruta", "#334155");
+            sampleBtn.setOnClickListener(v -> copyText(
+                    "cmd-new-chain",
+                    "chain-publica mi-web.chain --file \"$env:USERPROFILE\\Desktop\\mi-web.html\" --title \"Mi Web .chain\"",
+                    "Comando copiado para tu PC"));
+            routesContainer.addView(sampleBtn);
+            return;
+        }
+
+        int port = MiChainVpnService.activeGatewayPort > 0 ? MiChainVpnService.activeGatewayPort : 4001;
+        for (Object o : domains) {
+            if (!(o instanceof Map)) continue;
+            Map<String, Object> d = (Map<String, Object>) o;
+            String name = String.valueOf(d.get("name"));
+            String blk = String.valueOf(d.get("blockIndex"));
+            String hash = String.valueOf(d.get("contentHash"));
+            String hashShort = hash.length() > 14 ? hash.substring(0, 14) + "..." : hash;
+            String baseName = name.endsWith(".chain") ? name.substring(0, name.length() - 6) : name;
+            String pcCmd = "chain-publica " + name + " --file \"$env:USERPROFILE\\Desktop\\" + baseName + ".html\" --title \"" + name + "\"";
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.VERTICAL);
+            int rp = dp(10);
+            row.setPadding(rp, rp, rp, rp);
+            GradientDrawable rbg = new GradientDrawable();
+            rbg.setColor(Color.parseColor("#0f172a"));
+            rbg.setCornerRadius(dp(8));
+            rbg.setStroke(dp(1), Color.parseColor("#334155"));
+            row.setBackground(rbg);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = dp(8);
+            row.setLayoutParams(rlp);
+
+            row.addView(label(name + "  ·  Bloque #" + blk, 14, "#38bdf8", true));
+            TextView meta = label(
+                    "URL:    http://" + name + "/\n"
+                            + "Local:  http://127.0.0.1:" + port + "/ver/" + name + "\n"
+                            + "Hash:   " + hashShort,
+                    11, "#cbd5e1", false);
+            meta.setTypeface(Typeface.MONOSPACE);
+            row.addView(meta);
+
+            LinearLayout btns = new LinearLayout(this);
+            btns.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            blp.topMargin = dp(6);
+            btns.setLayoutParams(blp);
+
+            Button openBtn = smallButton("Abrir", "#0284c7");
+            openBtn.setOnClickListener(v ->
+                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://" + name + "/"))));
+            LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            leftLp.rightMargin = dp(6);
+            openBtn.setLayoutParams(leftLp);
+
+            Button copyCmdBtn = smallButton("Copiar cmd PC", "#334155");
+            copyCmdBtn.setOnClickListener(v -> copyText("cmd-" + name, pcCmd, "Comando de " + name + " copiado"));
+            LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f);
+            copyCmdBtn.setLayoutParams(rightLp);
+
+            btns.addView(openBtn);
+            btns.addView(copyCmdBtn);
+            row.addView(btns);
+            routesContainer.addView(row);
+        }
+    }
+
+    private void copyText(String label, String text, String toastMsg) {
+        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText(label, text));
+            toast(toastMsg);
+        }
+    }
+
+    private Button smallButton(String text, String hexBg) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextSize(12);
+        b.setTextColor(Color.WHITE);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(8), dp(6), dp(8), dp(6));
+        GradientDrawable bg = new GradientDrawable();
+        bg.setColor(Color.parseColor(hexBg));
+        bg.setCornerRadius(dp(8));
+        b.setBackground(bg);
+        return b;
     }
 
     private void renderPrivateKey() {
