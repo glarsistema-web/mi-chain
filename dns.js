@@ -511,6 +511,7 @@ class ChainDnsServer extends EventEmitter {
     defaultGatewayIp = '127.0.0.1',
     ttl = 60,
     blockchain = null,
+    nameResolver = null,
     gatewayUrls = [],
     upstreamDns = null,
     upstreamTimeoutMs = 3000,
@@ -541,6 +542,9 @@ class ChainDnsServer extends EventEmitter {
     if (!Number.isInteger(upstreamTimeoutMs) || upstreamTimeoutMs <= 0) {
       throw new RangeError(`Invalid upstreamTimeoutMs: ${upstreamTimeoutMs}`);
     }
+    if (nameResolver !== null && nameResolver !== undefined && typeof nameResolver !== 'function') {
+      throw new TypeError('nameResolver must be a function or null');
+    }
 
     const maxQueries = rateLimit && rateLimit.maxQueries !== undefined ? rateLimit.maxQueries : 120;
     const windowMs = rateLimit && rateLimit.windowMs !== undefined ? rateLimit.windowMs : 10000;
@@ -557,6 +561,7 @@ class ChainDnsServer extends EventEmitter {
     this.defaultGatewayIp = defaultGatewayIp;
     this.ttl = ttl;
     this.blockchain = blockchain || null;
+    this.nameResolver = nameResolver || null;
     this.gatewayUrls = gatewayUrls.map(normalizeGatewayUrl);
     this.upstreamDns = parseUpstreamDns(upstreamDns);
     this.upstreamTimeoutMs = upstreamTimeoutMs;
@@ -735,7 +740,32 @@ class ChainDnsServer extends EventEmitter {
       return null;
     }
 
+    if (this.nameResolver) {
+      const record = await this.nameResolver(normalized);
+      if (!record || typeof record !== 'object') {
+        return null;
+      }
+      return sanitizeResolvedRecord(
+        normalized,
+        record.contentHash,
+        record.isPublic,
+        record.blockIndex
+      );
+    }
+
     if (this.blockchain) {
+      if (typeof this.blockchain.resolveNameRecord === 'function') {
+        const record = this.blockchain.resolveNameRecord(normalized);
+        if (!record || typeof record !== 'object') {
+          return null;
+        }
+        return sanitizeResolvedRecord(
+          normalized,
+          record.contentHash,
+          record.isPublic,
+          record.blockIndex
+        );
+      }
       if (typeof this.blockchain.resolveName !== 'function') {
         return null;
       }
@@ -990,7 +1020,19 @@ class ChainDnsServer extends EventEmitter {
         return;
       }
 
-      const resolved = await this.resolveChainDomain(normName);
+      let resolved;
+      try {
+        resolved = await this.resolveChainDomain(normName);
+      } catch (err) {
+        this.stats.upstreamErrors += 1;
+        if (this.logger && typeof this.logger.warn === 'function') {
+          this.logger.warn(`[DNS] Error resolviendo ${normName}: ${err && err.message ? err.message : err}`);
+        }
+        if (this.running) {
+          this._sendServfail(query, rinfo);
+        }
+        return;
+      }
       if (!this.running) {
         return;
       }
