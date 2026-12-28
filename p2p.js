@@ -15,9 +15,19 @@ const {
   assertSafeHash,
   sanitizeFileName,
   sha256,
+  validateManifest,
 } = require('./storage');
 const {
+  hashData,
+} = require('./wallet');
+const {
+  extractBlockHeader,
+  computeMerkleProof,
+  isValidVirtualName,
+} = require('./blockchain');
+const {
   ONION_MAX_HOPS,
+  RELAY_MAX_CIPHERTEXT_BYTES,
   generateOnionKeyPair,
   validateOnionPublicKey,
   buildOnionPacket,
@@ -25,6 +35,9 @@ const {
   wrapOnionReply,
   unwrapOnionReply,
   selectOnionPath,
+  encryptRelayEnvelope,
+  verifyRelayEnvelopeOuter,
+  decryptRelayEnvelope,
 } = require('./onion');
 
 const PROTOCOL_VERSION = 'p2p-chain/1';
@@ -37,6 +50,12 @@ const MAX_PENDING_RELAYS = 2000;
 const RELAY_TTL_MS = 10000;
 const DIAL_BACKOFF_MS = 15000;
 const MAX_PENDING_PINGS = 20;
+const MAX_SEEN_RELAY_ENVELOPES = 5000;
+const MAX_RECEIVED_RELAY_MESSAGES = 200;
+const MAX_RELAY_FALLBACK_CANDIDATES = 5;
+const ONION_ATTESTATION_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const ONION_ATTESTATION_MAX_FUTURE_MS = 5 * 60 * 1000;
+const NODE_ID_RE = /^node-[a-f0-9]{16}$/;
 
 const OPCODES = Object.freeze({
   CONTINUATION: 0x00,
@@ -75,6 +94,14 @@ const ALLOWED_MESSAGE_TYPES = Object.freeze(new Set([
   'GATEWAY_EXCHANGE',
   'ONION_CELL',
   'ONION_REPLY',
+  'GET_HEADERS',
+  'HEADERS',
+  'RESOLVE_NAME',
+  'NAME_PROOF',
+  'RELAY_SEND',
+  'RELAY_ACK',
+  'RELAY_DELIVER',
+  'RELAY_POLL',
 ]));
 
 const FORBIDDEN_PAYLOAD_KEYS = Object.freeze(new Set([
@@ -639,6 +666,13 @@ class P2PNode extends EventEmitter {
     publicGatewayDomain = null,
     gatewayExchangeIntervalMs = 60000,
     gatewayTtlMs = 5 * 60 * 1000,
+    profile = 'pc',
+    operationMode = 'full',
+    relayCapable = null,
+    maxMailboxPerPeer = 50,
+    maxMailboxBytesPerPeer = 2 * 1024 * 1024,
+    maxMailboxTotalBytes = 10 * 1024 * 1024,
+    mailboxTtlMs = 5 * 60 * 1000,
   } = {}) {
     super();
 
@@ -691,6 +725,38 @@ class P2PNode extends EventEmitter {
       ? gatewayTtlMs
       : 5 * 60 * 1000;
 
+    const normProfile = profile === undefined || profile === null ? 'pc' : String(profile).trim().toLowerCase();
+    if (normProfile !== 'pc' && normProfile !== 'mobile') {
+      throw new Error(`Invalid profile: expected 'pc' or 'mobile', got ${profile}`);
+    }
+    const normMode = operationMode === undefined || operationMode === null ? 'full' : String(operationMode).trim().toLowerCase();
+    if (normMode !== 'full' && normMode !== 'light') {
+      throw new Error(`Invalid operationMode: expected 'full' or 'light', got ${operationMode}`);
+    }
+    this.profile = normProfile;
+    this.operationMode = normMode;
+    this._configuredRelayCapable = relayCapable === null || relayCapable === undefined
+      ? null
+      : Boolean(relayCapable);
+    this.relayCapable = this.operationMode === 'full'
+      ? (this._configuredRelayCapable !== null ? this._configuredRelayCapable : true)
+      : false;
+
+    this.maxMailboxPerPeer = Number.isInteger(maxMailboxPerPeer) && maxMailboxPerPeer > 0 ? maxMailboxPerPeer : 50;
+    this.maxMailboxBytesPerPeer = Number.isInteger(maxMailboxBytesPerPeer) && maxMailboxBytesPerPeer > 0
+      ? maxMailboxBytesPerPeer
+      : 2 * 1024 * 1024;
+    this.maxMailboxTotalBytes = Number.isInteger(maxMailboxTotalBytes) && maxMailboxTotalBytes > 0
+      ? maxMailboxTotalBytes
+      : 10 * 1024 * 1024;
+    this.mailboxTtlMs = Number.isInteger(mailboxTtlMs) && mailboxTtlMs > 0
+      ? mailboxTtlMs
+      : 5 * 60 * 1000;
+
+    if (typeof this.storage.setMode === 'function') {
+      this.storage.setMode(this.operationMode);
+    }
+
     if (publicGatewayUrl !== null && publicGatewayUrl !== undefined && String(publicGatewayUrl).trim() !== '') {
       const normalizedGw = isAuthorizedGatewayUrl(String(publicGatewayUrl), { localMode: this.localMode });
       if (!normalizedGw) {
@@ -731,6 +797,9 @@ class P2PNode extends EventEmitter {
     this._onionPrivateKey = onionKp.privateKey;
     this._prevOnionPublicKey = null;
     this._prevOnionPrivateKey = null;
+    this.onionKeyTimestamp = 0;
+    this.onionKeySignature = null;
+    this._signOnionKeyAttestation();
 
     this.server = null;
     this.running = false;
@@ -744,6 +813,13 @@ class P2PNode extends EventEmitter {
     this.pendingOnionWaiters = new Map();
     this.pendingChunkWaiters = new Map();
     this.pendingManifestWaiters = new Map();
+    this.pendingNameWaiters = new Map();
+    this.pendingRelayAckWaiters = new Map();
+    this.pendingRelayResponseWaiters = new Map();
+    this.relayMailbox = new Map();
+    this._relayMailboxBytes = 0;
+    this.seenRelayEnvelopeIds = new Map();
+    this.receivedRelayMessages = [];
     this.rateLimits = new Map();
     this.seenMessages = new Map();
     this.activeTimers = new Set();
@@ -766,6 +842,11 @@ class P2PNode extends EventEmitter {
       onionRelayed: 0,
       onionServed: 0,
       onionRejected: 0,
+      relayForwarded: 0,
+      relayQueued: 0,
+      relayDelivered: 0,
+      relayRejected: 0,
+      relayDroppedReplays: 0,
     };
   }
 
@@ -817,7 +898,87 @@ class P2PNode extends EventEmitter {
 
   _getChainHeight() {
     const latest = this.blockchain.getLatestBlock();
-    return latest ? latest.index : 0;
+    const blockHeight = latest ? latest.index : 0;
+    const headerHeight = typeof this.blockchain.getHeaderHeight === 'function'
+      ? this.blockchain.getHeaderHeight()
+      : 0;
+    return Math.max(blockHeight, headerHeight);
+  }
+
+  _getHeaderHeight() {
+    if (typeof this.blockchain.getHeaderHeight === 'function') {
+      return this.blockchain.getHeaderHeight();
+    }
+    return this._getChainHeight();
+  }
+
+  _signOnionKeyAttestation() {
+    const now = Date.now();
+    this.onionKeyTimestamp = now > this.onionKeyTimestamp ? now : this.onionKeyTimestamp + 1;
+    const attestation = {
+      type: 'ONION_KEY_ATTESTATION',
+      nodeId: this.nodeId,
+      publicKey: this.publicKey,
+      onionPublicKey: this.onionPublicKey,
+      timestamp: this.onionKeyTimestamp,
+    };
+    this.onionKeySignature = this.wallet.sign(attestation);
+    return {
+      onionKeyTimestamp: this.onionKeyTimestamp,
+      onionKeySignature: this.onionKeySignature,
+    };
+  }
+
+  _verifyOnionKeyAttestation(entry, now = Date.now()) {
+    if (!entry || typeof entry !== 'object') return false;
+    if (!validateOnionPublicKey(entry.onionPublicKey)) return false;
+    if (
+      typeof entry.onionKeyTimestamp !== 'number' ||
+      !Number.isFinite(entry.onionKeyTimestamp) ||
+      entry.onionKeyTimestamp <= 0
+    ) {
+      return false;
+    }
+    if (entry.onionKeyTimestamp > now + ONION_ATTESTATION_MAX_FUTURE_MS) {
+      return false;
+    }
+    if (now - entry.onionKeyTimestamp > ONION_ATTESTATION_MAX_AGE_MS) {
+      return false;
+    }
+    if (typeof entry.onionKeySignature !== 'string' || entry.onionKeySignature.length === 0) {
+      return false;
+    }
+    const attestation = {
+      type: 'ONION_KEY_ATTESTATION',
+      nodeId: entry.nodeId,
+      publicKey: entry.publicKey,
+      onionPublicKey: entry.onionPublicKey,
+      timestamp: entry.onionKeyTimestamp,
+    };
+    return verifySignature(entry.publicKey, attestation, entry.onionKeySignature);
+  }
+
+  setOperationMode(mode) {
+    const normMode = typeof mode === 'string' ? mode.trim().toLowerCase() : '';
+    if (normMode !== 'full' && normMode !== 'light') {
+      throw new Error(`Invalid operationMode: expected 'full' or 'light', got ${mode}`);
+    }
+    this.operationMode = normMode;
+    this.relayCapable = normMode === 'full'
+      ? (this._configuredRelayCapable !== null ? this._configuredRelayCapable : true)
+      : false;
+    if (this.storage && typeof this.storage.setMode === 'function') {
+      this.storage.setMode(normMode);
+    }
+    this.emit('mode:changed', {
+      mode: this.operationMode,
+      operationMode: this.operationMode,
+      relayCapable: this.relayCapable,
+    });
+    if (this.running) {
+      this._sendPeerExchange();
+    }
+    return { operationMode: this.operationMode, relayCapable: this.relayCapable };
   }
 
   _getLocalAdvertisableEndpoint() {
@@ -835,6 +996,7 @@ class P2PNode extends EventEmitter {
     this._prevOnionPrivateKey = this._onionPrivateKey;
     this.onionPublicKey = nextKp.publicKey;
     this._onionPrivateKey = nextKp.privateKey;
+    this._signOnionKeyAttestation();
     if (this.running) {
       this._sendPeerExchange();
     }
@@ -857,11 +1019,18 @@ class P2PNode extends EventEmitter {
       challenge,
     };
     const signature = this.wallet.sign(signingObj);
+    const endpoint = this._getLocalAdvertisableEndpoint();
     const payload = {
       protocol: PROTOCOL_VERSION,
       nodeId: this.nodeId,
       publicKey: this.publicKey,
       onionPublicKey: this.onionPublicKey,
+      onionKeyTimestamp: this.onionKeyTimestamp,
+      onionKeySignature: this.onionKeySignature,
+      mode: this.operationMode,
+      profile: this.profile,
+      relayCapable: this.relayCapable,
+      natBehind: !endpoint,
       challenge,
       signature,
       networkId: this.networkId,
@@ -871,7 +1040,6 @@ class P2PNode extends EventEmitter {
       minBlockIntervalMs,
       region: this.region,
     };
-    const endpoint = this._getLocalAdvertisableEndpoint();
     if (endpoint) {
       payload.endpoint = endpoint;
     }
@@ -884,6 +1052,12 @@ class P2PNode extends EventEmitter {
       nodeId: peer.nodeId,
       publicKey: peer.publicKey,
       region: peer.region,
+      mode: peer.operationMode,
+      operationMode: peer.operationMode,
+      profile: peer.profile,
+      relayCapable: peer.relayCapable,
+      natBehind: peer.natBehind,
+      viaRelayNodeIds: Array.isArray(peer.viaRelayNodeIds) ? [...peer.viaRelayNodeIds] : [],
       direction: peer.isClient ? 'outbound' : 'inbound',
       handshaked: peer.handshaked,
       chainHeight: peer.remoteChainHeight,
@@ -959,7 +1133,24 @@ class P2PNode extends EventEmitter {
     return entry;
   }
 
-  _upsertKnownPeer(entry) {
+  _sanitizeViaRelayNodeIds(rawIds, subjectNodeId = null) {
+    if (!Array.isArray(rawIds)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const id of rawIds) {
+      if (typeof id !== 'string') continue;
+      const trimmed = id.trim();
+      if (!NODE_ID_RE.test(trimmed)) continue;
+      if (trimmed === this.nodeId || (subjectNodeId && trimmed === subjectNodeId)) continue;
+      if (seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+      if (out.length >= 10) break;
+    }
+    return out;
+  }
+
+  _upsertKnownPeer(entry, { allowDirectHandshakeKey = false } = {}) {
     if (!entry || typeof entry.nodeId !== 'string' || entry.nodeId === this.nodeId) return false;
     if (!validatePublicKey(entry.publicKey)) return false;
     if (entry.nodeId !== deriveNodeId(entry.publicKey)) {
@@ -971,6 +1162,58 @@ class P2PNode extends EventEmitter {
       return false;
     }
 
+    const now = Date.now();
+    const existing = this.knownPeers.get(entry.nodeId);
+
+    let acceptedOnionPublicKey = existing ? existing.onionPublicKey : null;
+    let acceptedOnionTimestamp = existing ? (existing.onionKeyTimestamp || 0) : 0;
+    let acceptedOnionSignature = existing ? (existing.onionKeySignature || null) : null;
+
+    if (entry.onionPublicKey !== null && entry.onionPublicKey !== undefined) {
+      if (!validateOnionPublicKey(entry.onionPublicKey)) {
+        this.stats.securityBlockedCount += 1;
+        this.emit('peer:security_blocked', { nodeId: entry.nodeId, reason: 'INVALID_ONION_KEY' });
+        return false;
+      }
+
+      const hasAttestation =
+        typeof entry.onionKeyTimestamp === 'number' ||
+        typeof entry.onionKeySignature === 'string';
+
+      if (hasAttestation) {
+        if (!this._verifyOnionKeyAttestation(entry, now)) {
+          this.stats.securityBlockedCount += 1;
+          this.emit('peer:security_blocked', { nodeId: entry.nodeId, reason: 'INVALID_ONION_KEY_ATTESTATION' });
+          return false;
+        }
+        if (existing && existing.onionKeyTimestamp) {
+          if (entry.onionKeyTimestamp < existing.onionKeyTimestamp) {
+            this.stats.securityBlockedCount += 1;
+            this.emit('peer:security_blocked', { nodeId: entry.nodeId, reason: 'STALE_ONION_KEY_ATTESTATION' });
+            return false;
+          }
+          if (
+            entry.onionKeyTimestamp === existing.onionKeyTimestamp &&
+            existing.onionPublicKey &&
+            entry.onionPublicKey !== existing.onionPublicKey
+          ) {
+            this.stats.securityBlockedCount += 1;
+            this.emit('peer:security_blocked', { nodeId: entry.nodeId, reason: 'EQUIVOCATING_ONION_KEY' });
+            return false;
+          }
+        }
+        acceptedOnionPublicKey = entry.onionPublicKey;
+        acceptedOnionTimestamp = entry.onionKeyTimestamp;
+        acceptedOnionSignature = entry.onionKeySignature;
+      } else if (allowDirectHandshakeKey) {
+        acceptedOnionPublicKey = entry.onionPublicKey;
+      } else {
+        this.stats.securityBlockedCount += 1;
+        this.emit('peer:security_blocked', { nodeId: entry.nodeId, reason: 'UNSIGNED_ONION_KEY' });
+        return false;
+      }
+    }
+
     let endpoint = null;
     if (typeof entry.endpoint === 'string' && entry.endpoint.trim()) {
       if (isAuthorizedPeerEndpoint(entry.endpoint, { localMode: this.localMode })) {
@@ -980,21 +1223,48 @@ class P2PNode extends EventEmitter {
       }
     }
 
-    const now = Date.now();
-    const existing = this.knownPeers.get(entry.nodeId);
+    const incomingMode = entry.mode === 'light' || entry.mode === 'full'
+      ? entry.mode
+      : (entry.operationMode === 'light' || entry.operationMode === 'full' ? entry.operationMode : null);
+    const mode = incomingMode || (existing ? existing.mode : 'full');
+    const profile = entry.profile === 'mobile' || entry.profile === 'pc'
+      ? entry.profile
+      : (existing ? existing.profile : 'pc');
+    const relayCapable = mode === 'light'
+      ? false
+      : (typeof entry.relayCapable === 'boolean'
+          ? entry.relayCapable
+          : (existing && typeof existing.relayCapable === 'boolean' ? existing.relayCapable : true));
+    const finalEndpoint = endpoint || (existing ? existing.endpoint : null);
+    const natBehind = typeof entry.natBehind === 'boolean'
+      ? entry.natBehind
+      : (existing && typeof existing.natBehind === 'boolean' ? existing.natBehind : !finalEndpoint);
+
+    const incomingRelays = this._sanitizeViaRelayNodeIds(entry.viaRelayNodeIds, entry.nodeId);
+    const mergedRelays = this._sanitizeViaRelayNodeIds(
+      [...incomingRelays, ...(existing && Array.isArray(existing.viaRelayNodeIds) ? existing.viaRelayNodeIds : [])],
+      entry.nodeId
+    );
+
     const updated = {
       nodeId: entry.nodeId,
       publicKey: entry.publicKey,
-      onionPublicKey: validateOnionPublicKey(entry.onionPublicKey)
-        ? entry.onionPublicKey
-        : (existing ? existing.onionPublicKey : null),
+      onionPublicKey: acceptedOnionPublicKey,
+      onionKeyTimestamp: acceptedOnionTimestamp,
+      onionKeySignature: acceptedOnionSignature,
+      mode,
+      operationMode: mode,
+      profile,
+      relayCapable,
+      natBehind,
+      viaRelayNodeIds: mergedRelays,
       chainHeight: Number.isInteger(entry.chainHeight) ? entry.chainHeight : (existing ? existing.chainHeight : 0),
       region: sanitizeRegion(entry.region) || (existing ? existing.region : null),
       rttMs: typeof entry.rttMs === 'number' && Number.isFinite(entry.rttMs) && entry.rttMs >= 0
         ? Number(entry.rttMs.toFixed(3))
         : (existing ? existing.rttMs : null),
       lastSeen: Math.min(now, typeof entry.lastSeen === 'number' && Number.isFinite(entry.lastSeen) ? entry.lastSeen : now),
-      endpoint: endpoint || (existing ? existing.endpoint : null),
+      endpoint: finalEndpoint,
     };
     this.knownPeers.set(entry.nodeId, updated);
     this._pruneKnownPeers(now);
@@ -1036,34 +1306,67 @@ class P2PNode extends EventEmitter {
     this._pruneKnownPeers(now);
     const list = [];
     const seenIds = new Set([this.nodeId]);
+    const selfIsRelay = this.operationMode === 'full' && this.relayCapable;
 
+    const selfEp = this._getLocalAdvertisableEndpoint();
     const selfEntry = {
       nodeId: this.nodeId,
       publicKey: this.publicKey,
       onionPublicKey: this.onionPublicKey,
+      onionKeyTimestamp: this.onionKeyTimestamp,
+      onionKeySignature: this.onionKeySignature,
+      mode: this.operationMode,
+      profile: this.profile,
+      relayCapable: this.relayCapable,
+      natBehind: !selfEp,
+      viaRelayNodeIds: [],
       chainHeight: this._getChainHeight(),
       region: this.region,
       rttMs: 0,
       lastSeen: now,
     };
-    const selfEp = this._getLocalAdvertisableEndpoint();
     if (selfEp) selfEntry.endpoint = selfEp;
     list.push(selfEntry);
 
     for (const p of this.peers.values()) {
       if (p.closed || !p.handshaked || !p.nodeId || seenIds.has(p.nodeId)) continue;
       seenIds.add(p.nodeId);
+      const validEp = p.endpoint && isAuthorizedPeerEndpoint(p.endpoint, { localMode: this.localMode })
+        ? p.endpoint
+        : null;
+      const kp = this.knownPeers.get(p.nodeId);
+      const rawRelays = [
+        ...(selfIsRelay ? [this.nodeId] : []),
+        ...(Array.isArray(p.viaRelayNodeIds) ? p.viaRelayNodeIds : []),
+        ...(kp && Array.isArray(kp.viaRelayNodeIds) ? kp.viaRelayNodeIds : []),
+      ];
+      const viaRelayNodeIds = [];
+      const relaySeen = new Set();
+      for (const rId of rawRelays) {
+        if (typeof rId === 'string' && NODE_ID_RE.test(rId) && rId !== p.nodeId && !relaySeen.has(rId)) {
+          relaySeen.add(rId);
+          viaRelayNodeIds.push(rId);
+          if (viaRelayNodeIds.length >= 10) break;
+        }
+      }
       const item = {
         nodeId: p.nodeId,
         publicKey: p.publicKey,
         onionPublicKey: p.onionPublicKey || null,
+        onionKeyTimestamp: p.onionKeyTimestamp || (kp ? kp.onionKeyTimestamp : 0),
+        onionKeySignature: p.onionKeySignature || (kp ? kp.onionKeySignature : null),
+        mode: p.operationMode || 'full',
+        profile: p.profile || 'pc',
+        relayCapable: p.operationMode === 'light' ? false : Boolean(p.relayCapable),
+        natBehind: typeof p.natBehind === 'boolean' ? p.natBehind : !validEp,
+        viaRelayNodeIds,
         chainHeight: p.remoteChainHeight,
         region: p.region,
         rttMs: p.rttMs !== null ? Number(p.rttMs.toFixed(3)) : null,
         lastSeen: p.lastPongAt || p.connectedAt,
       };
-      if (p.endpoint && isAuthorizedPeerEndpoint(p.endpoint, { localMode: this.localMode })) {
-        item.endpoint = p.endpoint;
+      if (validEp) {
+        item.endpoint = validEp;
       }
       list.push(item);
       if (list.length >= 50) break;
@@ -1077,6 +1380,13 @@ class P2PNode extends EventEmitter {
           nodeId: kp.nodeId,
           publicKey: kp.publicKey,
           onionPublicKey: kp.onionPublicKey || null,
+          onionKeyTimestamp: kp.onionKeyTimestamp || 0,
+          onionKeySignature: kp.onionKeySignature || null,
+          mode: kp.mode || 'full',
+          profile: kp.profile || 'pc',
+          relayCapable: kp.mode === 'light' ? false : Boolean(kp.relayCapable),
+          natBehind: typeof kp.natBehind === 'boolean' ? kp.natBehind : !kp.endpoint,
+          viaRelayNodeIds: Array.isArray(kp.viaRelayNodeIds) ? [...kp.viaRelayNodeIds] : [],
           chainHeight: kp.chainHeight,
           region: kp.region,
           rttMs: kp.rttMs,
@@ -1225,6 +1535,24 @@ class P2PNode extends EventEmitter {
     }
     this.pendingManifestWaiters.clear();
 
+    for (const waiter of this.pendingNameWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error('Node shutting down'));
+    }
+    this.pendingNameWaiters.clear();
+
+    for (const waiter of this.pendingRelayAckWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error('Node shutting down'));
+    }
+    this.pendingRelayAckWaiters.clear();
+
+    for (const waiter of this.pendingRelayResponseWaiters.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(new Error('Node shutting down'));
+    }
+    this.pendingRelayResponseWaiters.clear();
+
     for (const waiter of this.pendingOnionWaiters.values()) {
       clearTimeout(waiter.timer);
       for (const k of waiter.replyKeys) {
@@ -1324,6 +1652,16 @@ class P2PNode extends EventEmitter {
       nodeId: null,
       publicKey: null,
       onionPublicKey: null,
+      onionKeyTimestamp: 0,
+      onionKeySignature: null,
+      operationMode: 'full',
+      profile: 'pc',
+      relayCapable: true,
+      natBehind: false,
+      viaRelayNodeIds: [],
+      _pendingHeaderBuffer: null,
+      _retryingFullHeaders: false,
+      _fullHeaderRequestId: null,
       region: null,
       protocol: null,
       networkId: null,
@@ -1531,6 +1869,20 @@ class P2PNode extends EventEmitter {
     for (const [reqId, waiter] of this.pendingManifestWaiters.entries()) {
       if (waiter.peerId === peerId) {
         this.pendingManifestWaiters.delete(reqId);
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error(reason));
+      }
+    }
+    for (const [reqId, waiter] of this.pendingNameWaiters.entries()) {
+      if (waiter.peerId === peerId) {
+        this.pendingNameWaiters.delete(reqId);
+        clearTimeout(waiter.timer);
+        waiter.reject(new Error(reason));
+      }
+    }
+    for (const [msgId, waiter] of this.pendingRelayAckWaiters.entries()) {
+      if (waiter.peerId === peerId) {
+        this.pendingRelayAckWaiters.delete(msgId);
         clearTimeout(waiter.timer);
         waiter.reject(new Error(reason));
       }
@@ -1894,6 +2246,12 @@ class P2PNode extends EventEmitter {
           clearTimeout(mw.timer);
           mw.reject(new Error(payload.reason || payload.message || 'Peer error'));
         }
+        const nw = this.pendingNameWaiters.get(reqId);
+        if (nw) {
+          this.pendingNameWaiters.delete(reqId);
+          clearTimeout(nw.timer);
+          nw.reject(new Error(payload.reason || payload.message || 'Peer error'));
+        }
       }
       this.emit('peer:error', {
         peerId: peer.id,
@@ -2023,6 +2381,19 @@ class P2PNode extends EventEmitter {
     if (!verifySignature(payload.publicKey, signedObj, payload.signature)) {
       return { valid: false, reason: 'INVALID_SIGNATURE', message: 'Invalid handshake ECDSA signature' };
     }
+    if (
+      (payload.onionKeyTimestamp !== undefined || payload.onionKeySignature !== undefined) &&
+      !this._verifyOnionKeyAttestation({
+        nodeId: payload.nodeId,
+        publicKey: payload.publicKey,
+        onionPublicKey: payload.onionPublicKey,
+        onionKeyTimestamp: payload.onionKeyTimestamp,
+        onionKeySignature: payload.onionKeySignature,
+      })
+    ) {
+      this.stats.securityBlockedCount += 1;
+      return { valid: false, reason: 'INVALID_ONION_ATTESTATION', message: 'Invalid onion key attestation' };
+    }
 
     if (this.knownNodeKeys.has(payload.nodeId) && this.knownNodeKeys.get(payload.nodeId) !== payload.publicKey) {
       this.stats.securityBlockedCount += 1;
@@ -2067,6 +2438,15 @@ class P2PNode extends EventEmitter {
     peer.nodeId = payload.nodeId;
     peer.publicKey = payload.publicKey;
     peer.onionPublicKey = validateOnionPublicKey(payload.onionPublicKey) ? payload.onionPublicKey : null;
+    peer.onionKeyTimestamp = typeof payload.onionKeyTimestamp === 'number' && Number.isFinite(payload.onionKeyTimestamp)
+      ? payload.onionKeyTimestamp
+      : 0;
+    peer.onionKeySignature = typeof payload.onionKeySignature === 'string' ? payload.onionKeySignature : null;
+    peer.operationMode = payload.mode === 'light' || payload.mode === 'full' ? payload.mode : 'full';
+    peer.profile = payload.profile === 'mobile' || payload.profile === 'pc' ? payload.profile : 'pc';
+    peer.relayCapable = peer.operationMode === 'light'
+      ? false
+      : (typeof payload.relayCapable === 'boolean' ? payload.relayCapable : true);
     peer.region = sanitizeRegion(payload.region);
     peer.protocol = payload.protocol;
     peer.networkId = payload.networkId;
@@ -2084,17 +2464,24 @@ class P2PNode extends EventEmitter {
         this.stats.rejectedPeerAddresses += 1;
       }
     }
+    peer.natBehind = typeof payload.natBehind === 'boolean' ? payload.natBehind : !peer.endpoint;
 
     this._upsertKnownPeer({
       nodeId: peer.nodeId,
       publicKey: peer.publicKey,
       onionPublicKey: peer.onionPublicKey,
+      onionKeyTimestamp: peer.onionKeyTimestamp,
+      onionKeySignature: peer.onionKeySignature,
+      mode: peer.operationMode,
+      profile: peer.profile,
+      relayCapable: peer.relayCapable,
+      natBehind: peer.natBehind,
       chainHeight: peer.remoteChainHeight,
       region: peer.region,
       rttMs: peer.rttMs,
       lastSeen: Date.now(),
       endpoint: peer.endpoint,
-    });
+    }, { allowDirectHandshakeKey: true });
 
     const newKey = `${peer.remoteAddress}:${peer.remotePort}:${peer.nodeId}`;
     if (oldKey !== newKey) {
@@ -2146,12 +2533,23 @@ class P2PNode extends EventEmitter {
       this.emit('peer:handshake', this._peerSummary(peer));
     }
 
+    if (this.operationMode === 'full' && this.relayCapable) {
+      this._drainRelayMailboxForPeer(peer);
+      if (!wasHandshaked) {
+        this._sendPeerExchange();
+      }
+    }
+
     if (this.publicGatewayUrl || this.knownGateways.size > 0) {
       this._sendGatewayExchange(peer);
     }
 
-    if (peer.remoteChainHeight > this._getChainHeight()) {
-      this.requestChain(peer.id);
+    if (!wasHandshaked && peer.remoteChainHeight > this._getChainHeight()) {
+      if (this.operationMode === 'light') {
+        this.requestHeaders(peer.id, { fromIndex: this._getHeaderHeight() + 1, limit: 500 });
+      } else if (peer.operationMode !== 'light') {
+        this.requestChain(peer.id);
+      }
     }
   }
 
@@ -2192,13 +2590,20 @@ class P2PNode extends EventEmitter {
     }
 
     this._sendPeerExchange(peer);
+    if (this.operationMode === 'full' && this.relayCapable) {
+      this._drainRelayMailboxForPeer(peer);
+    }
     if (this.publicGatewayUrl || this.knownGateways.size > 0) {
       this._sendGatewayExchange(peer);
     }
     this._resolveHandshakeWaiter(peer, null);
 
-    if (peer.remoteChainHeight > this._getChainHeight()) {
-      this.requestChain(peer.id);
+    if (!wasHandshaked && peer.remoteChainHeight > this._getChainHeight()) {
+      if (this.operationMode === 'light') {
+        this.requestHeaders(peer.id, { fromIndex: this._getHeaderHeight() + 1, limit: 500 });
+      } else if (peer.operationMode !== 'light') {
+        this.requestChain(peer.id);
+      }
     }
   }
 
@@ -2436,14 +2841,21 @@ class P2PNode extends EventEmitter {
         const now = Date.now();
         const selfAdvertised = Boolean(this._getLocalAdvertisableEndpoint());
         for (const entry of slice) {
-          let safeEntry = entry;
-          if (entry && entry.nodeId === peer.nodeId && validateOnionPublicKey(entry.onionPublicKey)) {
-            peer.onionPublicKey = entry.onionPublicKey;
-          } else if (entry && entry.nodeId !== peer.nodeId && this._isConnectedToNodeId(entry.nodeId)) {
-            // Do not let third-party gossip override a directly handshaked peer's onion key
-            safeEntry = { ...entry, onionPublicKey: null };
+          if (!entry || typeof entry !== 'object') continue;
+          const accepted = this._upsertKnownPeer(entry);
+          if (accepted && entry.nodeId === peer.nodeId) {
+            const kp = this.knownPeers.get(peer.nodeId);
+            if (kp) {
+              peer.onionPublicKey = kp.onionPublicKey;
+              peer.onionKeyTimestamp = kp.onionKeyTimestamp;
+              peer.onionKeySignature = kp.onionKeySignature;
+              peer.operationMode = kp.mode;
+              peer.profile = kp.profile;
+              peer.relayCapable = kp.relayCapable;
+              peer.natBehind = kp.natBehind;
+              peer.viaRelayNodeIds = kp.viaRelayNodeIds;
+            }
           }
-          const accepted = this._upsertKnownPeer(safeEntry);
           const shouldInitiate = !selfAdvertised || this.nodeId < entry.nodeId;
           if (
             accepted &&
@@ -2457,6 +2869,7 @@ class P2PNode extends EventEmitter {
           ) {
             const backoffUntil = this.dialBackoff.get(entry.endpoint) || 0;
             if (now >= backoffUntil) {
+              this.dialBackoff.set(entry.endpoint, Date.now() + DIAL_BACKOFF_MS);
               this.connectToPeer(entry.endpoint).catch((err) => {
                 if (err && err.message === 'DUPLICATE_PEER') return;
                 this.dialBackoff.set(entry.endpoint, Date.now() + DIAL_BACKOFF_MS);
@@ -2483,12 +2896,23 @@ class P2PNode extends EventEmitter {
       }
 
       case 'GET_CHAIN': {
+        if (this.operationMode === 'light') {
+          this.sendToPeer(peer, 'ERROR', {
+            errorType: 'LIGHT_NODE_NO_FULL_CHAIN',
+            reason: 'LIGHT_NODE_NO_FULL_CHAIN',
+            message: 'Light node does not serve full chain blocks',
+          });
+          return;
+        }
         const chainJson = this.blockchain.chain.map((b) => (typeof b.toJSON === 'function' ? b.toJSON() : b));
         this._sendResponseWithLatency(peer, 'CHAIN', { chain: chainJson });
         return;
       }
 
       case 'CHAIN': {
+        if (this.operationMode === 'light') {
+          return;
+        }
         const chainData = Array.isArray(payload) ? payload : payload && payload.chain;
         if (!Array.isArray(chainData)) {
           throw new Error('CHAIN payload must include a chain array');
@@ -2517,7 +2941,253 @@ class P2PNode extends EventEmitter {
         return;
       }
 
+      case 'GET_HEADERS': {
+        const fromIndex = Number.isInteger(payload.fromIndex) && payload.fromIndex >= 0
+          ? payload.fromIndex
+          : 0;
+        const requestedLimit = Number.isInteger(payload.limit) && payload.limit > 0
+          ? Math.min(payload.limit, 500)
+          : 500;
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+        const allHeaders = Array.isArray(this.blockchain.headers) ? this.blockchain.headers : [];
+        const maxBytes = Math.max(4096, Math.floor(this.maxPayloadBytes * 0.8));
+
+        const headers = [];
+        let runningBytes = 64;
+        const end = Math.min(allHeaders.length, fromIndex + requestedLimit);
+        for (let i = fromIndex; i < end; i += 1) {
+          const hdr = extractBlockHeader(allHeaders[i]);
+          const itemBytes = Buffer.byteLength(JSON.stringify(hdr), 'utf8') + 2;
+          if (headers.length > 0 && runningBytes + itemBytes > maxBytes) {
+            break;
+          }
+          headers.push(hdr);
+          runningBytes += itemBytes;
+        }
+        const hasMore = fromIndex + headers.length < allHeaders.length;
+        const out = { headers, fromIndex, hasMore };
+        if (requestId) out.requestId = requestId;
+        this._sendResponseWithLatency(peer, 'HEADERS', out);
+        return;
+      }
+
+      case 'HEADERS': {
+        const hdrs = payload && payload.headers;
+        if (!Array.isArray(hdrs)) {
+          throw new Error('HEADERS payload must include a headers array');
+        }
+        const fromIndex = Number.isInteger(payload.fromIndex) && payload.fromIndex >= 0
+          ? payload.fromIndex
+          : 0;
+        const hasMore = Boolean(payload.hasMore);
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+
+        if (hdrs.length > 0) {
+          const lastHdr = hdrs[hdrs.length - 1];
+          if (lastHdr && Number.isInteger(lastHdr.index)) {
+            peer.remoteChainHeight = Math.max(peer.remoteChainHeight, lastHdr.index);
+          }
+        }
+
+        let needFullRestart = false;
+        let syncedAny = false;
+
+        if (fromIndex === 0) {
+          if (peer._fullHeaderRequestId && requestId && requestId !== peer._fullHeaderRequestId) {
+            return;
+          }
+          peer._pendingHeaderBuffer = [];
+          for (const h of hdrs) {
+            if (peer._pendingHeaderBuffer.length >= 100000) break;
+            peer._pendingHeaderBuffer.push(h);
+          }
+          if (!hasMore) {
+            const candidate = peer._pendingHeaderBuffer;
+            peer._pendingHeaderBuffer = null;
+            peer._retryingFullHeaders = false;
+            peer._fullHeaderRequestId = null;
+            const res = this.blockchain.replaceHeaders(candidate);
+            if (res && res.replaced) {
+              syncedAny = true;
+            } else if (res && res.reason && !res.reason.includes('greater cumulative work')) {
+              this.stats.securityBlockedCount += 1;
+              this.emit('header:rejected', { peerId: peer.id, reason: res.reason });
+            }
+          }
+        } else if (Array.isArray(peer._pendingHeaderBuffer)) {
+          if (peer._fullHeaderRequestId && requestId !== peer._fullHeaderRequestId) {
+            return;
+          }
+          if (fromIndex !== peer._pendingHeaderBuffer.length) {
+            peer._pendingHeaderBuffer = null;
+            peer._retryingFullHeaders = false;
+            peer._fullHeaderRequestId = null;
+            return;
+          }
+          for (const h of hdrs) {
+            if (peer._pendingHeaderBuffer.length >= 100000) break;
+            peer._pendingHeaderBuffer.push(h);
+          }
+          if (!hasMore) {
+            const candidate = peer._pendingHeaderBuffer;
+            peer._pendingHeaderBuffer = null;
+            peer._retryingFullHeaders = false;
+            peer._fullHeaderRequestId = null;
+            const res = this.blockchain.replaceHeaders(candidate);
+            if (res && res.replaced) {
+              syncedAny = true;
+            } else if (res && res.reason && !res.reason.includes('greater cumulative work')) {
+              this.stats.securityBlockedCount += 1;
+              this.emit('header:rejected', { peerId: peer.id, reason: res.reason });
+            }
+          }
+        } else {
+          for (const h of hdrs) {
+            if (h && h.index <= this._getHeaderHeight()) {
+              continue;
+            }
+            const res = this.blockchain.addHeader(h);
+            if (res && res.added) {
+              syncedAny = true;
+            } else {
+              const reason = res && res.reason ? res.reason : 'Header rejected';
+              if (
+                !peer._retryingFullHeaders &&
+                (reason.includes('mismatch') || reason.includes('does not match') || reason.includes('Previous header'))
+              ) {
+                needFullRestart = true;
+              } else {
+                this.stats.securityBlockedCount += 1;
+                this.emit('header:rejected', { peerId: peer.id, index: h ? h.index : null, reason });
+              }
+              break;
+            }
+          }
+        }
+
+        if (needFullRestart) {
+          peer._retryingFullHeaders = true;
+          peer._pendingHeaderBuffer = [];
+          peer._fullHeaderRequestId = crypto.randomBytes(16).toString('hex');
+          this.requestHeaders(peer.id, { fromIndex: 0, limit: 500, requestId: peer._fullHeaderRequestId });
+          return;
+        }
+
+        if (syncedAny) {
+          this.emit('headers:synced', {
+            peerId: peer.id,
+            nodeId: peer.nodeId,
+            headerHeight: this._getHeaderHeight(),
+            hasMore,
+          });
+        }
+
+        if (hasMore && hdrs.length > 0) {
+          this.requestHeaders(peer.id, {
+            fromIndex: fromIndex + hdrs.length,
+            limit: 500,
+            requestId: requestId || crypto.randomBytes(16).toString('hex'),
+          });
+        }
+        return;
+      }
+
+      case 'RESOLVE_NAME': {
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+        if (this.operationMode === 'light') {
+          const errOut = {
+            errorType: 'LIGHT_NODE_NO_FULL_CHAIN',
+            reason: 'LIGHT_NODE_NO_FULL_CHAIN',
+            message: 'Light node does not serve full-chain name proofs',
+          };
+          if (requestId) errOut.requestId = requestId;
+          this.sendToPeer(peer, 'ERROR', errOut);
+          return;
+        }
+
+        const rawName = typeof payload.name === 'string' ? payload.name.trim().toLowerCase() : '';
+        const tipHeight = this._getChainHeight();
+        if (!isValidVirtualName(rawName)) {
+          const out = { found: false, name: rawName, tipHeight };
+          if (requestId) out.requestId = requestId;
+          this._sendResponseWithLatency(peer, 'NAME_PROOF', out);
+          return;
+        }
+
+        const record = this.blockchain.resolveName(rawName);
+        if (!record) {
+          const out = { found: false, name: rawName, tipHeight };
+          if (requestId) out.requestId = requestId;
+          this._sendResponseWithLatency(peer, 'NAME_PROOF', out);
+          return;
+        }
+
+        const block = this.blockchain.chain[record.blockIndex];
+        const tx = block && Array.isArray(block.transactions)
+          ? block.transactions.find((t) => t && t.id === record.txId)
+          : null;
+        const mp = block && tx ? computeMerkleProof(block.transactions, record.txId) : null;
+        if (!block || !tx || !mp) {
+          const out = { found: false, name: rawName, tipHeight };
+          if (requestId) out.requestId = requestId;
+          this._sendResponseWithLatency(peer, 'NAME_PROOF', out);
+          return;
+        }
+
+        const out = {
+          found: true,
+          name: rawName,
+          blockIndex: record.blockIndex,
+          txIndex: mp.txIndex,
+          tx: typeof tx.toJSON === 'function' ? tx.toJSON() : tx,
+          merkleProof: mp.proof,
+          tipHeight,
+        };
+        if (requestId) out.requestId = requestId;
+        this._sendResponseWithLatency(peer, 'NAME_PROOF', out);
+        return;
+      }
+
+      case 'NAME_PROOF': {
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+        const waiter = requestId ? this.pendingNameWaiters.get(requestId) : null;
+        if (!waiter) return;
+
+        this.pendingNameWaiters.delete(requestId);
+        clearTimeout(waiter.timer);
+
+        if (payload.found === false) {
+          waiter.resolve({ found: false, tipHeight: payload.tipHeight ?? null });
+          return;
+        }
+
+        const proofName = typeof payload.name === 'string' ? payload.name.trim().toLowerCase() : '';
+        if (!proofName || proofName !== waiter.name) {
+          this.stats.securityBlockedCount += 1;
+          waiter.reject(new Error('NAME_PROOF domain name mismatch'));
+          return;
+        }
+
+        const applied = this.blockchain.applyVerifiedNameProof({
+          tx: payload.tx,
+          blockIndex: payload.blockIndex,
+          txIndex: payload.txIndex,
+          merkleProof: payload.merkleProof,
+        });
+        if (!applied || !applied.applied) {
+          this.stats.securityBlockedCount += 1;
+          waiter.reject(new Error((applied && applied.reason) || 'Invalid NAME_PROOF'));
+          return;
+        }
+
+        waiter.resolve({ found: true, record: applied.record });
+        return;
+      }
+
       case 'GET_BLOCK': {
+        if (this.operationMode === 'light') {
+          return;
+        }
         const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
         const hops = this._normalizeHops(payload.hops);
         if (hops.includes(this.nodeId)) return;
@@ -2593,6 +3263,9 @@ class P2PNode extends EventEmitter {
       }
 
       case 'NEW_TX': {
+        if (this.operationMode === 'light') {
+          return;
+        }
         const txData = payload && payload.tx ? payload.tx : payload;
         if (!txData || typeof txData !== 'object') {
           throw new Error('NEW_TX payload must be a transaction object');
@@ -2633,6 +3306,24 @@ class P2PNode extends EventEmitter {
         if (hops.includes(this.nodeId)) return;
         const ttl = this._normalizeTtl(payload.ttl);
 
+        if (this.operationMode === 'light') {
+          const localHeaderHeight = this._getHeaderHeight();
+          let header;
+          try {
+            header = extractBlockHeader(blockData);
+          } catch (_err) {
+            return;
+          }
+          const res = this.blockchain.addHeader(header);
+          if (res && res.added) {
+            peer.remoteChainHeight = Math.max(peer.remoteChainHeight, header.index ?? localHeaderHeight + 1);
+            this.emit('header:received', { peerId: peer.id, header: res.header });
+          } else if (Number.isInteger(header.index) && header.index > localHeaderHeight + 1) {
+            this.requestHeaders(peer.id, { fromIndex: localHeaderHeight + 1, limit: 500 });
+          }
+          return;
+        }
+
         const localHeight = this._getChainHeight();
         const res = this.blockchain.addBlock(blockData);
         if (res && res.added) {
@@ -2666,14 +3357,25 @@ class P2PNode extends EventEmitter {
         if (!payload || typeof payload !== 'object' || !payload.manifest) {
           return;
         }
+        if (type === 'NEW_MANIFEST' && this.operationMode === 'light') {
+          return;
+        }
         const contentHash = assertSafeHash(payload.contentHash, 'contentHash');
         const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
         const hops = this._normalizeHops(payload.hops);
         if (type === 'NEW_MANIFEST' && hops.includes(this.nodeId)) return;
         const ttl = this._normalizeTtl(payload.ttl);
 
+        const waiter = requestId ? this.pendingManifestWaiters.get(requestId) : null;
+        if (this.operationMode === 'light' && (!waiter || waiter.expectedHash !== contentHash)) {
+          return;
+        }
+
+        const useTemporary = Boolean(this.operationMode === 'light' || (waiter && waiter.temporary));
         const existed = this.storage.hasManifest(contentHash);
-        const saved = this.storage.saveManifest(payload.manifest, contentHash);
+        const saved = useTemporary && typeof this.storage.cacheManifest === 'function'
+          ? this.storage.cacheManifest(contentHash, payload.manifest)
+          : this.storage.saveManifest(payload.manifest, contentHash);
         const isNew = !existed;
 
         this.emit('manifest:received', {
@@ -2686,7 +3388,6 @@ class P2PNode extends EventEmitter {
         });
 
         if (requestId) {
-          const waiter = this.pendingManifestWaiters.get(requestId);
           if (waiter && waiter.expectedHash === saved.contentHash) {
             this.pendingManifestWaiters.delete(requestId);
             clearTimeout(waiter.timer);
@@ -2715,7 +3416,7 @@ class P2PNode extends EventEmitter {
           }
         }
 
-        if (type === 'NEW_MANIFEST' && isNew && ttl > 0) {
+        if (type === 'NEW_MANIFEST' && isNew && ttl > 0 && this.operationMode === 'full') {
           const nextHops = [...hops, this.nodeId];
           this._forwardToOtherPeers(
             'NEW_MANIFEST',
@@ -2725,7 +3426,7 @@ class P2PNode extends EventEmitter {
           );
         }
 
-        if (type === 'NEW_MANIFEST' && !requestId) {
+        if (type === 'NEW_MANIFEST' && !requestId && this.operationMode === 'full') {
           const missing = this.storage.getMissingChunks(saved.contentHash);
           for (const hash of missing) {
             this.sendToPeer(peer, 'GET_CHUNK', {
@@ -2740,8 +3441,18 @@ class P2PNode extends EventEmitter {
       }
 
       case 'GET_MANIFEST': {
-        const contentHash = assertSafeHash(payload.contentHash, 'contentHash');
         const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+        if (this.operationMode === 'light') {
+          const errOut = {
+            errorType: 'LIGHT_NODE_NO_STORAGE',
+            reason: 'LIGHT_NODE_NO_STORAGE',
+            message: 'Light node does not serve manifests',
+          };
+          if (requestId) errOut.requestId = requestId;
+          this.sendToPeer(peer, 'ERROR', errOut);
+          return;
+        }
+        const contentHash = assertSafeHash(payload.contentHash, 'contentHash');
         const hops = this._normalizeHops(payload.hops);
         if (hops.includes(this.nodeId)) return;
         const ttl = this._normalizeTtl(payload.ttl);
@@ -2777,6 +3488,9 @@ class P2PNode extends EventEmitter {
 
       case 'NEW_CHUNK':
       case 'CHUNK': {
+        if (type === 'NEW_CHUNK' && this.operationMode === 'light') {
+          return;
+        }
         const hash = assertSafeHash(payload.hash, 'hash');
         const data = payload && payload.data;
         const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
@@ -2821,7 +3535,11 @@ class P2PNode extends EventEmitter {
           if (waiter && waiter.expectedHash === hash) {
             this.pendingChunkWaiters.delete(requestId);
             clearTimeout(waiter.timer);
-            const res = this.storage.writeNetworkChunk(hash, buf, { requireInManifest: true });
+            const useTemporary = Boolean(this.operationMode === 'light' || waiter.temporary);
+            const res = this.storage.writeNetworkChunk(hash, buf, {
+              requireInManifest: true,
+              temporary: useTemporary,
+            });
             this.emit('chunk:received', {
               peerId: peer.id,
               originNodeId: payload.originNodeId || peer.nodeId,
@@ -2841,6 +3559,10 @@ class P2PNode extends EventEmitter {
             return;
           }
 
+          if (this.operationMode === 'light') {
+            return;
+          }
+
           const relay = this._takeRelay(requestId);
           if (relay && relay.type === 'CHUNK' && relay.expectedHash === hash) {
             const target = this.peers.get(relay.fromPeerId);
@@ -2855,6 +3577,10 @@ class P2PNode extends EventEmitter {
             }
             return;
           }
+        }
+
+        if (this.operationMode === 'light') {
+          return;
         }
 
         if (!this.storage.isChunkReferencedByManifest(hash)) {
@@ -2898,8 +3624,18 @@ class P2PNode extends EventEmitter {
       }
 
       case 'GET_CHUNK': {
-        const hash = assertSafeHash(payload.hash, 'hash');
         const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+        if (this.operationMode === 'light') {
+          const errOut = {
+            errorType: 'LIGHT_NODE_NO_STORAGE',
+            reason: 'LIGHT_NODE_NO_STORAGE',
+            message: 'Light node does not serve chunks',
+          };
+          if (requestId) errOut.requestId = requestId;
+          this.sendToPeer(peer, 'ERROR', errOut);
+          return;
+        }
+        const hash = assertSafeHash(payload.hash, 'hash');
         const hops = this._normalizeHops(payload.hops);
         if (hops.includes(this.nodeId)) return;
         const ttl = this._normalizeTtl(payload.ttl);
@@ -2958,6 +3694,26 @@ class P2PNode extends EventEmitter {
 
       case 'ONION_REPLY': {
         this._handleOnionReply(peer, payload);
+        return;
+      }
+
+      case 'RELAY_SEND': {
+        this._handleRelaySend(peer, payload);
+        return;
+      }
+
+      case 'RELAY_ACK': {
+        this._handleRelayAck(peer, payload);
+        return;
+      }
+
+      case 'RELAY_DELIVER': {
+        this._handleRelayDeliver(peer, payload);
+        return;
+      }
+
+      case 'RELAY_POLL': {
+        this._handleRelayPoll(peer, payload);
         return;
       }
 
@@ -3043,6 +3799,37 @@ class P2PNode extends EventEmitter {
     return this.broadcast('GET_CHAIN', {});
   }
 
+  requestChainFromFullPeers() {
+    let count = 0;
+    for (const peer of this.peers.values()) {
+      if (peer.closed || !peer.handshaked || peer.operationMode === 'light') continue;
+      if (this.sendToPeer(peer, 'GET_CHAIN', {})) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  requestHeaders(peerId = null, { fromIndex = null, limit = 500, requestId = null } = {}) {
+    const start = Number.isInteger(fromIndex) && fromIndex >= 0
+      ? fromIndex
+      : this._getHeaderHeight() + 1;
+    const clampedLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 500;
+    const reqId = typeof requestId === 'string' && requestId ? requestId : crypto.randomBytes(16).toString('hex');
+    const payload = { fromIndex: start, limit: clampedLimit, requestId: reqId };
+    if (peerId) {
+      return this.sendToPeer(peerId, 'GET_HEADERS', payload) ? 1 : 0;
+    }
+    let count = 0;
+    for (const peer of this.peers.values()) {
+      if (peer.closed || !peer.handshaked) continue;
+      if (this.sendToPeer(peer, 'GET_HEADERS', payload)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   requestManifest(contentHash, peerId = null) {
     assertSafeHash(contentHash, 'contentHash');
     const payload = {
@@ -3085,8 +3872,11 @@ class P2PNode extends EventEmitter {
     return list;
   }
 
-  _requestManifestFromPeer(peer, contentHash, timeoutMs) {
+  _requestManifestFromPeer(peer, contentHash, timeoutMs, { temporary = null } = {}) {
     const requestId = crypto.randomBytes(16).toString('hex');
+    const useTemporary = temporary !== null && temporary !== undefined
+      ? Boolean(temporary)
+      : (this.operationMode === 'light');
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pendingManifestWaiters.delete(requestId)) {
@@ -3098,6 +3888,7 @@ class P2PNode extends EventEmitter {
       this.pendingManifestWaiters.set(requestId, {
         expectedHash: contentHash,
         peerId: peer.id,
+        temporary: useTemporary,
         timer,
         resolve,
         reject,
@@ -3117,8 +3908,11 @@ class P2PNode extends EventEmitter {
     });
   }
 
-  _requestChunkFromPeer(peer, hash, timeoutMs) {
+  _requestChunkFromPeer(peer, hash, timeoutMs, { temporary = null } = {}) {
     const requestId = crypto.randomBytes(16).toString('hex');
+    const useTemporary = temporary !== null && temporary !== undefined
+      ? Boolean(temporary)
+      : (this.operationMode === 'light');
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pendingChunkWaiters.delete(requestId)) {
@@ -3130,6 +3924,7 @@ class P2PNode extends EventEmitter {
       this.pendingChunkWaiters.set(requestId, {
         expectedHash: hash,
         peerId: peer.id,
+        temporary: useTemporary,
         timer,
         resolve,
         reject,
@@ -3149,97 +3944,305 @@ class P2PNode extends EventEmitter {
     });
   }
 
-  async syncContent(contentHash, { timeoutMs = 15000, perPeerTimeoutMs = 2000 } = {}) {
-    assertSafeHash(contentHash, 'contentHash');
+  _requestNameFromPeer(peer, name, timeoutMs) {
+    const requestId = crypto.randomBytes(16).toString('hex');
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingNameWaiters.delete(requestId)) {
+          reject(new Error('Name resolution request timeout'));
+        }
+      }, timeoutMs);
+      timer.unref();
+
+      this.pendingNameWaiters.set(requestId, {
+        name,
+        peerId: peer.id,
+        timer,
+        resolve,
+        reject,
+      });
+
+      const sent = this.sendToPeer(peer, 'RESOLVE_NAME', {
+        name,
+        requestId,
+      });
+      if (!sent) {
+        this.pendingNameWaiters.delete(requestId);
+        clearTimeout(timer);
+        reject(new Error('Failed to send RESOLVE_NAME'));
+      }
+    });
+  }
+
+  _getRelayFallbackCandidates({ requireFull = true, excludeNodeIds = new Set() } = {}) {
+    const connectedRelays = new Map();
+    for (const p of this.peers.values()) {
+      if (p.closed || !p.handshaked || !p.nodeId) continue;
+      if (p.operationMode === 'light' || p.relayCapable === false) continue;
+      connectedRelays.set(p.nodeId, {
+        peer: p,
+        rttMs: p.rttMs !== null ? p.rttMs : 50,
+      });
+    }
+    if (connectedRelays.size === 0) return [];
+
+    const candidates = [];
+    for (const kp of this.knownPeers.values()) {
+      if (!kp || !kp.nodeId || kp.nodeId === this.nodeId) continue;
+      if (excludeNodeIds.has(kp.nodeId) || this._isConnectedToNodeId(kp.nodeId)) continue;
+      if (requireFull && kp.mode === 'light') continue;
+      if (!validateOnionPublicKey(kp.onionPublicKey)) continue;
+      if (!Array.isArray(kp.viaRelayNodeIds) || kp.viaRelayNodeIds.length === 0) continue;
+
+      let bestRelay = null;
+      let bestCompositeRtt = Infinity;
+      const targetRtt = typeof kp.rttMs === 'number' && Number.isFinite(kp.rttMs) ? kp.rttMs : 50;
+      for (const rId of kp.viaRelayNodeIds) {
+        const rel = connectedRelays.get(rId);
+        if (!rel) continue;
+        const composite = rel.rttMs + targetRtt;
+        if (composite < bestCompositeRtt) {
+          bestCompositeRtt = composite;
+          bestRelay = rel;
+        }
+      }
+      if (bestRelay) {
+        candidates.push({
+          targetNodeId: kp.nodeId,
+          relayNodeId: bestRelay.peer.nodeId,
+          compositeRttMs: bestCompositeRtt,
+        });
+      }
+    }
+
+    candidates.sort((a, b) => {
+      if (a.compositeRttMs !== b.compositeRttMs) return a.compositeRttMs - b.compositeRttMs;
+      return a.targetNodeId.localeCompare(b.targetNodeId);
+    });
+    return candidates.slice(0, MAX_RELAY_FALLBACK_CANDIDATES);
+  }
+
+  async resolveName(name, { timeoutMs = 10000, perPeerTimeoutMs = 2000 } = {}) {
+    if (typeof name !== 'string') return null;
+    const norm = name.trim().toLowerCase();
+    if (!isValidVirtualName(norm)) return null;
 
     const deadline = Date.now() + timeoutMs;
-    const sources = {};
-    const peerOrderUsed = [];
-    let fallbacksTriggered = 0;
-    let fetchedChunks = 0;
+    const directCandidates = this.getPeersByLatency().filter((p) => p.operationMode !== 'light');
 
-    if (!this.storage.hasManifest(contentHash)) {
-      while (!this.storage.hasManifest(contentHash) && Date.now() < deadline) {
-        const candidates = this.getPeersByLatency();
-        if (candidates.length === 0) {
-          await new Promise((r) => setTimeout(r, 100));
-          continue;
+    for (const peer of directCandidates) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      try {
+        const res = await this._requestNameFromPeer(peer, norm, Math.min(perPeerTimeoutMs, remaining));
+        if (res && res.found && res.record) {
+          return res.record;
         }
-        for (const peer of candidates) {
-          if (this.storage.hasManifest(contentHash)) break;
-          const remaining = deadline - Date.now();
-          if (remaining <= 0) break;
-          if (!peerOrderUsed.includes(peer.nodeId)) peerOrderUsed.push(peer.nodeId);
-          try {
-            await this._requestManifestFromPeer(peer, contentHash, Math.min(perPeerTimeoutMs, remaining));
-            break;
-          } catch (_err) {
-            fallbacksTriggered += 1;
-          }
-        }
-        if (!this.storage.hasManifest(contentHash) && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 100));
-        }
+      } catch (_err) {
+        // Fallback to next peer
       }
+    }
+
+    const relayCandidates = this._getRelayFallbackCandidates({ requireFull: true });
+    for (const cand of relayCandidates) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      try {
+        const res = await this.resolveNameViaRelay(cand.targetNodeId, norm, {
+          relayNodeId: cand.relayNodeId,
+          timeoutMs: Math.min(perPeerTimeoutMs, remaining),
+        });
+        if (res && res.found && res.record) {
+          return res.record;
+        }
+      } catch (_err) {
+        // Fallback to next relay target
+      }
+    }
+
+    return null;
+  }
+
+  async syncContent(contentHash, { timeoutMs = 15000, perPeerTimeoutMs = 2000, temporary = null } = {}) {
+    assertSafeHash(contentHash, 'contentHash');
+
+    const isTemporary = temporary !== null && temporary !== undefined
+      ? Boolean(temporary)
+      : (this.operationMode === 'light');
+    const hasPin = typeof this.storage.pinManifest === 'function' && typeof this.storage.unpinManifest === 'function';
+    if (hasPin) {
+      this.storage.pinManifest(contentHash);
+    }
+
+    try {
+      const deadline = Date.now() + timeoutMs;
+      const sources = {};
+      const peerOrderUsed = [];
+      let fallbacksTriggered = 0;
+      let fetchedChunks = 0;
+
       if (!this.storage.hasManifest(contentHash)) {
-        throw new Error(`Timeout (${timeoutMs}ms) waiting for manifest ${contentHash}`);
-      }
-    }
-
-    const manifest = this.storage.getManifest(contentHash);
-    let missing = this.storage.getMissingChunks(contentHash);
-
-    for (const chunkHash of missing) {
-      if (!this.storage.isChunkReferencedByManifest(chunkHash)) continue;
-      let obtained = this.storage.hasChunk(chunkHash);
-      while (!obtained && Date.now() < deadline) {
-        const candidates = this.getPeersByLatency();
-        if (candidates.length === 0) {
-          await new Promise((r) => setTimeout(r, 100));
-          continue;
-        }
-        for (const peer of candidates) {
-          if (this.storage.hasChunk(chunkHash)) {
-            obtained = true;
-            break;
+        const failedDirect = new Set();
+        const failedRelay = new Set();
+        while (!this.storage.hasManifest(contentHash) && Date.now() < deadline) {
+          const directCandidates = this.getPeersByLatency().filter(
+            (p) => p.operationMode !== 'light' && !failedDirect.has(p.nodeId)
+          );
+          for (const peer of directCandidates) {
+            if (this.storage.hasManifest(contentHash)) break;
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) break;
+            if (!peerOrderUsed.includes(peer.nodeId)) peerOrderUsed.push(peer.nodeId);
+            try {
+              await this._requestManifestFromPeer(peer, contentHash, Math.min(perPeerTimeoutMs, remaining), {
+                temporary: isTemporary,
+              });
+              break;
+            } catch (_err) {
+              failedDirect.add(peer.nodeId);
+              fallbacksTriggered += 1;
+            }
           }
-          const remaining = deadline - Date.now();
-          if (remaining <= 0) break;
-          if (!peerOrderUsed.includes(peer.nodeId)) peerOrderUsed.push(peer.nodeId);
-          try {
-            const res = await this._requestChunkFromPeer(peer, chunkHash, Math.min(perPeerTimeoutMs, remaining));
-            sources[chunkHash] = res.originNodeId || res.fromNodeId || peer.nodeId;
-            fetchedChunks += 1;
-            obtained = true;
-            break;
-          } catch (_err) {
-            fallbacksTriggered += 1;
+
+          if (!this.storage.hasManifest(contentHash) && Date.now() < deadline) {
+            const relayCandidates = this._getRelayFallbackCandidates({
+              requireFull: true,
+              excludeNodeIds: failedRelay,
+            });
+            for (const cand of relayCandidates) {
+              if (this.storage.hasManifest(contentHash)) break;
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) break;
+              if (!peerOrderUsed.includes(cand.targetNodeId)) peerOrderUsed.push(cand.targetNodeId);
+              try {
+                const res = await this.requestManifestViaRelay(cand.targetNodeId, contentHash, {
+                  relayNodeId: cand.relayNodeId,
+                  timeoutMs: Math.min(perPeerTimeoutMs, remaining),
+                });
+                if (isTemporary && typeof this.storage.cacheManifest === 'function') {
+                  this.storage.cacheManifest(contentHash, res.manifest);
+                } else {
+                  this.storage.saveManifest(res.manifest, contentHash);
+                }
+                break;
+              } catch (_err) {
+                failedRelay.add(cand.targetNodeId);
+                fallbacksTriggered += 1;
+              }
+            }
+          }
+
+          if (!this.storage.hasManifest(contentHash) && Date.now() < deadline) {
+            failedDirect.clear();
+            failedRelay.clear();
+            await new Promise((r) => setTimeout(r, 100));
           }
         }
-        if (!obtained && Date.now() < deadline) {
-          await new Promise((r) => setTimeout(r, 50));
+        if (!this.storage.hasManifest(contentHash)) {
+          throw new Error(`Timeout (${timeoutMs}ms) waiting for manifest ${contentHash}`);
         }
       }
-      if (!obtained) {
-        throw new Error(`Timeout (${timeoutMs}ms) waiting for chunk ${chunkHash} of ${contentHash}`);
+
+      const manifest = this.storage.getManifest(contentHash);
+      const missing = this.storage.getMissingChunks(contentHash);
+
+      for (const chunkHash of missing) {
+        if (!this.storage.isChunkReferencedByManifest(chunkHash)) continue;
+        let obtained = this.storage.hasChunk(chunkHash);
+        const failedDirect = new Set();
+        const failedRelay = new Set();
+
+        while (!obtained && Date.now() < deadline) {
+          const directCandidates = this.getPeersByLatency().filter(
+            (p) => p.operationMode !== 'light' && !failedDirect.has(p.nodeId)
+          );
+          for (const peer of directCandidates) {
+            if (this.storage.hasChunk(chunkHash)) {
+              obtained = true;
+              break;
+            }
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) break;
+            if (!peerOrderUsed.includes(peer.nodeId)) peerOrderUsed.push(peer.nodeId);
+            try {
+              const res = await this._requestChunkFromPeer(peer, chunkHash, Math.min(perPeerTimeoutMs, remaining), {
+                temporary: isTemporary,
+              });
+              sources[chunkHash] = res.originNodeId || res.fromNodeId || peer.nodeId;
+              fetchedChunks += 1;
+              obtained = true;
+              break;
+            } catch (_err) {
+              failedDirect.add(peer.nodeId);
+              fallbacksTriggered += 1;
+            }
+          }
+
+          if (!obtained && Date.now() < deadline) {
+            const relayCandidates = this._getRelayFallbackCandidates({
+              requireFull: true,
+              excludeNodeIds: failedRelay,
+            });
+            for (const cand of relayCandidates) {
+              if (this.storage.hasChunk(chunkHash)) {
+                obtained = true;
+                break;
+              }
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) break;
+              if (!peerOrderUsed.includes(cand.targetNodeId)) peerOrderUsed.push(cand.targetNodeId);
+              try {
+                const res = await this.requestChunkViaRelay(cand.targetNodeId, chunkHash, {
+                  relayNodeId: cand.relayNodeId,
+                  timeoutMs: Math.min(perPeerTimeoutMs, remaining),
+                });
+                this.storage.writeNetworkChunk(chunkHash, res.buffer, {
+                  requireInManifest: true,
+                  temporary: isTemporary,
+                });
+                sources[chunkHash] = cand.targetNodeId;
+                fetchedChunks += 1;
+                obtained = true;
+                break;
+              } catch (_err) {
+                failedRelay.add(cand.targetNodeId);
+                fallbacksTriggered += 1;
+              }
+            }
+          }
+
+          if (!obtained && Date.now() < deadline) {
+            failedDirect.clear();
+            failedRelay.clear();
+            await new Promise((r) => setTimeout(r, 50));
+          }
+        }
+        if (!obtained) {
+          throw new Error(`Timeout (${timeoutMs}ms) waiting for chunk ${chunkHash} of ${contentHash}`);
+        }
+      }
+
+      const verification = this.storage.verifyManifestAndChunks(contentHash);
+      if (!verification.valid) {
+        throw new Error(`Content verification failed for ${contentHash}: ${verification.errors.join('; ')}`);
+      }
+
+      return {
+        contentHash,
+        manifest,
+        totalChunks: manifest.chunks.length,
+        fetchedChunks,
+        sources,
+        peerOrderUsed,
+        fallbacksTriggered,
+        temporary: isTemporary,
+        verified: true,
+      };
+    } finally {
+      if (hasPin) {
+        this.storage.unpinManifest(contentHash);
       }
     }
-
-    const verification = this.storage.verifyManifestAndChunks(contentHash);
-    if (!verification.valid) {
-      throw new Error(`Content verification failed for ${contentHash}: ${verification.errors.join('; ')}`);
-    }
-
-    return {
-      contentHash,
-      manifest,
-      totalChunks: manifest.chunks.length,
-      fetchedChunks,
-      sources,
-      peerOrderUsed,
-      fallbacksTriggered,
-      verified: true,
-    };
   }
 
   _prunePendingOnionRelays(now = Date.now()) {
@@ -3335,6 +4338,15 @@ class P2PNode extends EventEmitter {
       }
     }
 
+    if (peeled.kind === 'RELAY' || peeled.kind === 'EXIT') {
+      if (this.operationMode === 'light' || !this.relayCapable) {
+        const errReply = wrapOnionReply({ ok: false, error: 'LIGHT_MODE_NO_RELAY' }, peeled.replyKey, { isWrapped: false });
+        this.sendToPeer(peer, 'ONION_REPLY', { hopId, reply: errReply });
+        this.stats.onionRejected += 1;
+        return;
+      }
+    }
+
     if (peeled.kind === 'RELAY') {
       let nextPeer = null;
       for (const other of this.peers.values()) {
@@ -3413,7 +4425,14 @@ class P2PNode extends EventEmitter {
   async onionRequest(exitRequest, { targetNodeId = null, maxHops = ONION_MAX_HOPS, timeoutMs = 10000 } = {}) {
     const connected = [];
     for (const p of this.peers.values()) {
-      if (!p.closed && p.handshaked && p.nodeId && validateOnionPublicKey(p.onionPublicKey)) {
+      if (
+        !p.closed &&
+        p.handshaked &&
+        p.nodeId &&
+        p.operationMode !== 'light' &&
+        p.relayCapable !== false &&
+        validateOnionPublicKey(p.onionPublicKey)
+      ) {
         connected.push({ nodeId: p.nodeId, onionPublicKey: p.onionPublicKey, peer: p });
       }
     }
@@ -3426,7 +4445,12 @@ class P2PNode extends EventEmitter {
       candidatesMap.set(c.nodeId, { nodeId: c.nodeId, onionPublicKey: c.onionPublicKey });
     }
     for (const kp of this.knownPeers.values()) {
-      if (!candidatesMap.has(kp.nodeId) && validateOnionPublicKey(kp.onionPublicKey)) {
+      if (
+        !candidatesMap.has(kp.nodeId) &&
+        kp.mode !== 'light' &&
+        kp.relayCapable !== false &&
+        validateOnionPublicKey(kp.onionPublicKey)
+      ) {
         candidatesMap.set(kp.nodeId, { nodeId: kp.nodeId, onionPublicKey: kp.onionPublicKey });
       }
     }
@@ -3493,6 +4517,830 @@ class P2PNode extends EventEmitter {
     return result;
   }
 
+  _pruneRelayMailbox(now = Date.now()) {
+    for (const [toNodeId, bucket] of this.relayMailbox.entries()) {
+      const kept = [];
+      for (const item of bucket) {
+        if (item.expiresAt > now) {
+          kept.push(item);
+        } else {
+          this._relayMailboxBytes = Math.max(0, this._relayMailboxBytes - item.sizeBytes);
+        }
+      }
+      if (kept.length === 0) {
+        this.relayMailbox.delete(toNodeId);
+      } else if (kept.length !== bucket.length) {
+        this.relayMailbox.set(toNodeId, kept);
+      }
+    }
+  }
+
+  _enqueueRelayMailbox(toNodeId, envelope, expiresAt, sizeBytes) {
+    this._pruneRelayMailbox(Date.now());
+    const bucket = this.relayMailbox.get(toNodeId) || [];
+    for (const existing of bucket) {
+      if (existing.envelope && existing.envelope.msgId === envelope.msgId) {
+        return { queued: true, deduplicated: true };
+      }
+    }
+
+    let peerBytes = 0;
+    for (const item of bucket) {
+      peerBytes += item.sizeBytes;
+    }
+
+    if (bucket.length >= this.maxMailboxPerPeer || peerBytes + sizeBytes > this.maxMailboxBytesPerPeer) {
+      return { queued: false, reason: 'MAILBOX_PEER_QUOTA_EXCEEDED' };
+    }
+    if (this._relayMailboxBytes + sizeBytes > this.maxMailboxTotalBytes) {
+      return { queued: false, reason: 'MAILBOX_FULL' };
+    }
+
+    bucket.push({ envelope, expiresAt, sizeBytes });
+    this.relayMailbox.set(toNodeId, bucket);
+    this._relayMailboxBytes += sizeBytes;
+    return { queued: true, deduplicated: false };
+  }
+
+  _drainRelayMailboxForPeer(peer) {
+    if (!peer || peer.closed || !peer.handshaked || !peer.nodeId) return 0;
+    const now = Date.now();
+    this._pruneRelayMailbox(now);
+    const bucket = this.relayMailbox.get(peer.nodeId);
+    if (!bucket || bucket.length === 0) return 0;
+
+    let drained = 0;
+    const remaining = [];
+    for (let i = 0; i < bucket.length; i += 1) {
+      const item = bucket[i];
+      if (item.expiresAt <= now) {
+        this._relayMailboxBytes = Math.max(0, this._relayMailboxBytes - item.sizeBytes);
+        continue;
+      }
+      if (this.sendToPeer(peer, 'RELAY_DELIVER', { envelope: item.envelope })) {
+        this._relayMailboxBytes = Math.max(0, this._relayMailboxBytes - item.sizeBytes);
+        this.stats.relayDelivered += 1;
+        this.stats.relayedMessages += 1;
+        drained += 1;
+      } else {
+        for (let j = i; j < bucket.length; j += 1) {
+          remaining.push(bucket[j]);
+        }
+        break;
+      }
+    }
+
+    if (remaining.length === 0) {
+      this.relayMailbox.delete(peer.nodeId);
+    } else {
+      this.relayMailbox.set(peer.nodeId, remaining);
+    }
+    return drained;
+  }
+
+  _handleRelaySend(peer, payload) {
+    const envelope = payload && payload.envelope;
+    const msgId = envelope && typeof envelope.msgId === 'string' ? envelope.msgId : null;
+    const toNodeId = envelope && typeof envelope.toNodeId === 'string' ? envelope.toNodeId : null;
+
+    if (this.operationMode !== 'full' || !this.relayCapable) {
+      this.stats.relayRejected += 1;
+      this.sendToPeer(peer, 'RELAY_ACK', {
+        msgId,
+        toNodeId,
+        status: 'rejected',
+        reason: 'LIGHT_MODE_NO_RELAY',
+      });
+      return;
+    }
+
+    const outer = verifyRelayEnvelopeOuter(envelope);
+    if (!outer.valid) {
+      this.stats.relayRejected += 1;
+      this.stats.securityBlockedCount += 1;
+      this.sendToPeer(peer, 'RELAY_ACK', {
+        msgId,
+        toNodeId,
+        status: 'rejected',
+        reason: outer.reason || 'INVALID_RELAY_ENVELOPE',
+      });
+      return;
+    }
+
+    if (!this._recordKnownNodeKey(outer.fromNodeId, outer.fromPublicKey)) {
+      this.stats.relayRejected += 1;
+      this.stats.securityBlockedCount += 1;
+      this.sendToPeer(peer, 'RELAY_ACK', {
+        msgId: outer.msgId,
+        toNodeId: outer.toNodeId,
+        status: 'rejected',
+        reason: 'NODE_KEY_MISMATCH',
+      });
+      return;
+    }
+
+    let targetPeer = null;
+    for (const p of this.peers.values()) {
+      if (!p.closed && p.handshaked && p.nodeId === outer.toNodeId) {
+        targetPeer = p;
+        break;
+      }
+    }
+
+    if (targetPeer) {
+      const sent = this.sendToPeer(targetPeer, 'RELAY_DELIVER', { envelope });
+      if (sent) {
+        this.stats.relayForwarded += 1;
+        this.stats.relayedMessages += 1;
+        this.sendToPeer(peer, 'RELAY_ACK', {
+          msgId: outer.msgId,
+          toNodeId: outer.toNodeId,
+          status: 'delivered',
+        });
+        return;
+      }
+    }
+
+    const sizeBytes = Buffer.byteLength(JSON.stringify(envelope), 'utf8');
+    const effectiveExpiresAt = Math.min(outer.expiresAt, Date.now() + this.mailboxTtlMs);
+    const queued = this._enqueueRelayMailbox(outer.toNodeId, envelope, effectiveExpiresAt, sizeBytes);
+    if (!queued.queued) {
+      this.stats.relayRejected += 1;
+      this.sendToPeer(peer, 'RELAY_ACK', {
+        msgId: outer.msgId,
+        toNodeId: outer.toNodeId,
+        status: 'rejected',
+        reason: queued.reason,
+      });
+      return;
+    }
+
+    if (!queued.deduplicated) {
+      this.stats.relayQueued += 1;
+    }
+    this.sendToPeer(peer, 'RELAY_ACK', {
+      msgId: outer.msgId,
+      toNodeId: outer.toNodeId,
+      status: 'queued',
+    });
+  }
+
+  _handleRelayAck(_peer, payload) {
+    const msgId = payload && typeof payload.msgId === 'string' ? payload.msgId : null;
+    const status = payload && typeof payload.status === 'string' ? payload.status : null;
+    const reason = payload && typeof payload.reason === 'string' ? payload.reason : null;
+    const toNodeId = payload && typeof payload.toNodeId === 'string' ? payload.toNodeId : null;
+
+    if (msgId) {
+      const waiter = this.pendingRelayAckWaiters.get(msgId);
+      if (waiter) {
+        this.pendingRelayAckWaiters.delete(msgId);
+        clearTimeout(waiter.timer);
+        if (status === 'rejected') {
+          const err = new Error(reason || 'RELAY_REJECTED');
+          err.reason = reason || 'RELAY_REJECTED';
+          waiter.reject(err);
+        } else {
+          waiter.resolve({ msgId, toNodeId, status });
+        }
+      }
+    }
+
+    this.emit('relay:ack', { msgId, toNodeId, status, reason });
+  }
+
+  _handleRelayPoll(peer, payload) {
+    if (this.operationMode !== 'full' || !this.relayCapable) {
+      this.sendToPeer(peer, 'ERROR', {
+        errorType: 'LIGHT_MODE_NO_RELAY',
+        reason: 'LIGHT_MODE_NO_RELAY',
+        message: 'Light node does not provide relay mailbox service',
+      });
+      return;
+    }
+    if (payload && typeof payload.toNodeId === 'string' && payload.toNodeId !== peer.nodeId) {
+      this._recordSecurityBlock(peer, 'UNAUTHORIZED_MAILBOX_POLL', 'Cannot poll another nodeId mailbox');
+      return;
+    }
+    this._drainRelayMailboxForPeer(peer);
+  }
+
+  _pruneSeenRelayEnvelopeIds(now = Date.now()) {
+    for (const [id, expiresAt] of this.seenRelayEnvelopeIds.entries()) {
+      if (expiresAt <= now) {
+        this.seenRelayEnvelopeIds.delete(id);
+      }
+    }
+    while (this.seenRelayEnvelopeIds.size >= MAX_SEEN_RELAY_ENVELOPES) {
+      const oldest = this.seenRelayEnvelopeIds.keys().next().value;
+      if (oldest === undefined) break;
+      this.seenRelayEnvelopeIds.delete(oldest);
+    }
+  }
+
+  _sendEncryptedRelayReply(relayPeer, toNodeId, targetOnionKey, payloadObj) {
+    if (!relayPeer || relayPeer.closed || !validateOnionPublicKey(targetOnionKey)) {
+      return false;
+    }
+    const envelope = encryptRelayEnvelope(payloadObj, targetOnionKey, this.wallet, {
+      toNodeId,
+      fromOnionPublicKey: this.onionPublicKey,
+    });
+    return this.sendToPeer(relayPeer, 'RELAY_SEND', { envelope });
+  }
+
+  _handleRelayDeliver(peer, payload) {
+    const envelope = payload && payload.envelope;
+    if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
+      this.stats.securityBlockedCount += 1;
+      return;
+    }
+    if (typeof envelope.msgId !== 'string' || !envelope.msgId) {
+      this.stats.securityBlockedCount += 1;
+      return;
+    }
+    if (typeof envelope.fromNodeId !== 'string' || !NODE_ID_RE.test(envelope.fromNodeId)) {
+      this.stats.securityBlockedCount += 1;
+      return;
+    }
+
+    const now = Date.now();
+    this._pruneSeenRelayEnvelopeIds(now);
+    const replayKey = `${envelope.fromNodeId}:${envelope.msgId}`;
+    if (this.seenRelayEnvelopeIds.has(replayKey)) {
+      this.stats.relayDroppedReplays += 1;
+      return;
+    }
+
+    if (envelope.toNodeId !== this.nodeId) {
+      this.stats.securityBlockedCount += 1;
+      return;
+    }
+
+    const pinnedPubKey = this.knownNodeKeys.has(envelope.fromNodeId)
+      ? this.knownNodeKeys.get(envelope.fromNodeId)
+      : null;
+
+    const dec = decryptRelayEnvelope(envelope, this._onionPrivateKey, {
+      prevOnionPrivateKey: this._prevOnionPrivateKey,
+      knownPublicKey: pinnedPubKey,
+      now,
+    });
+    if (!dec || !dec.valid) {
+      this.stats.securityBlockedCount += 1;
+      this.emit('peer:security_blocked', {
+        peerId: peer.id,
+        nodeId: peer.nodeId,
+        reason: 'INVALID_RELAY_ENVELOPE',
+        detail: dec ? dec.reason : 'Decryption failed',
+      });
+      return;
+    }
+
+    const expiresAt = typeof envelope.timestamp === 'number' && typeof envelope.ttlMs === 'number'
+      ? envelope.timestamp + envelope.ttlMs
+      : now + this.mailboxTtlMs;
+    this.seenRelayEnvelopeIds.set(replayKey, expiresAt);
+
+    this._recordKnownNodeKey(dec.fromNodeId, dec.fromPublicKey);
+    if (dec.fromOnionPublicKey && validateOnionPublicKey(dec.fromOnionPublicKey)) {
+      const existingKp = this.knownPeers.get(dec.fromNodeId);
+      if (!existingKp) {
+        this._upsertKnownPeer({
+          nodeId: dec.fromNodeId,
+          publicKey: dec.fromPublicKey,
+          onionPublicKey: dec.fromOnionPublicKey,
+          viaRelayNodeIds: peer.nodeId ? [peer.nodeId] : [],
+          lastSeen: now,
+        }, { allowDirectHandshakeKey: true });
+      } else if (!existingKp.onionPublicKey) {
+        existingKp.onionPublicKey = dec.fromOnionPublicKey;
+      }
+    }
+
+    const inner = dec.payload;
+    if (!inner || typeof inner !== 'object') return;
+
+    const kp = this.knownPeers.get(dec.fromNodeId);
+    const replyOnionKey = dec.fromOnionPublicKey || (kp && kp.onionPublicKey) || null;
+
+    switch (inner.kind) {
+      case 'DIRECT_MSG':
+      case 'TEXT': {
+        const record = {
+          fromNodeId: dec.fromNodeId,
+          msgId: dec.msgId,
+          timestamp: dec.timestamp,
+          body: inner.body,
+        };
+        this.receivedRelayMessages.push(record);
+        if (this.receivedRelayMessages.length > MAX_RECEIVED_RELAY_MESSAGES) {
+          this.receivedRelayMessages.shift();
+        }
+        this.emit('relay:message', { ...record });
+        return;
+      }
+
+      case 'GET_CHUNK': {
+        const requestId = typeof inner.requestId === 'string' ? inner.requestId : null;
+        if (!replyOnionKey || !requestId) return;
+        if (this.operationMode !== 'full') {
+          this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+            kind: 'CHUNK_RES',
+            ok: false,
+            requestId,
+            hash: inner.hash || null,
+            error: 'LIGHT_NODE_NO_STORAGE',
+          });
+          return;
+        }
+        let hash;
+        try {
+          hash = assertSafeHash(inner.hash, 'hash');
+        } catch (_err) {
+          this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+            kind: 'CHUNK_RES',
+            ok: false,
+            requestId,
+            hash: inner.hash || null,
+            error: 'INVALID_CHUNK_HASH',
+          });
+          return;
+        }
+        if (!this.storage.isChunkReferencedByManifest(hash)) {
+          this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+            kind: 'CHUNK_RES',
+            ok: false,
+            requestId,
+            hash,
+            error: 'CHUNK_NOT_IN_MANIFEST',
+          });
+          return;
+        }
+        const chunkBuf = this.storage.readNetworkChunk(hash, { requireInManifest: true });
+        if (!chunkBuf) {
+          this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+            kind: 'CHUNK_RES',
+            ok: false,
+            requestId,
+            hash,
+            error: 'CHUNK_NOT_FOUND',
+          });
+          return;
+        }
+        this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+          kind: 'CHUNK_RES',
+          ok: true,
+          requestId,
+          hash,
+          data: chunkBuf.toString('base64'),
+        });
+        return;
+      }
+
+      case 'CHUNK_RES': {
+        const requestId = typeof inner.requestId === 'string' ? inner.requestId : null;
+        const waiter = requestId ? this.pendingRelayResponseWaiters.get(requestId) : null;
+        if (!waiter || waiter.expectedKind !== 'CHUNK_RES' || waiter.fromNodeId !== dec.fromNodeId) {
+          return;
+        }
+        this.pendingRelayResponseWaiters.delete(requestId);
+        clearTimeout(waiter.timer);
+        if (!inner.ok) {
+          waiter.reject(new Error(inner.error || 'CHUNK_UNAVAILABLE'));
+          return;
+        }
+        if (typeof inner.data !== 'string') {
+          this.stats.chunkVerificationFailures += 1;
+          this.stats.securityBlockedCount += 1;
+          waiter.reject(new Error('Invalid relay chunk data'));
+          return;
+        }
+        const buf = Buffer.from(inner.data, 'base64');
+        if (sha256(buf) !== waiter.expectedHash) {
+          this.stats.chunkVerificationFailures += 1;
+          this.stats.securityBlockedCount += 1;
+          this.emit('chunk:verification_failed', {
+            nodeId: dec.fromNodeId,
+            hash: waiter.expectedHash,
+            requestId,
+            reason: 'SHA256_MISMATCH',
+            viaRelay: true,
+          });
+          waiter.reject(new Error('Relay chunk SHA-256 verification failed'));
+          return;
+        }
+        waiter.resolve({
+          hash: waiter.expectedHash,
+          buffer: buf,
+          size: buf.length,
+          fromNodeId: dec.fromNodeId,
+        });
+        return;
+      }
+
+      case 'GET_MANIFEST': {
+        const requestId = typeof inner.requestId === 'string' ? inner.requestId : null;
+        if (!replyOnionKey || !requestId) return;
+        if (this.operationMode !== 'full') {
+          this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+            kind: 'MANIFEST_RES',
+            ok: false,
+            requestId,
+            contentHash: inner.contentHash || null,
+            error: 'LIGHT_NODE_NO_STORAGE',
+          });
+          return;
+        }
+        let contentHash;
+        try {
+          contentHash = assertSafeHash(inner.contentHash, 'contentHash');
+        } catch (_err) {
+          this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+            kind: 'MANIFEST_RES',
+            ok: false,
+            requestId,
+            contentHash: inner.contentHash || null,
+            error: 'INVALID_CONTENT_HASH',
+          });
+          return;
+        }
+        const manifest = this.storage.getManifest(contentHash);
+        if (!manifest) {
+          this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+            kind: 'MANIFEST_RES',
+            ok: false,
+            requestId,
+            contentHash,
+            error: 'MANIFEST_NOT_FOUND',
+          });
+          return;
+        }
+        this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+          kind: 'MANIFEST_RES',
+          ok: true,
+          requestId,
+          contentHash,
+          manifest,
+        });
+        return;
+      }
+
+      case 'MANIFEST_RES': {
+        const requestId = typeof inner.requestId === 'string' ? inner.requestId : null;
+        const waiter = requestId ? this.pendingRelayResponseWaiters.get(requestId) : null;
+        if (!waiter || waiter.expectedKind !== 'MANIFEST_RES' || waiter.fromNodeId !== dec.fromNodeId) {
+          return;
+        }
+        this.pendingRelayResponseWaiters.delete(requestId);
+        clearTimeout(waiter.timer);
+        if (!inner.ok) {
+          waiter.reject(new Error(inner.error || 'MANIFEST_UNAVAILABLE'));
+          return;
+        }
+        try {
+          validateManifest(inner.manifest);
+          if (hashData(inner.manifest) !== waiter.expectedHash) {
+            throw new Error('Manifest contentHash mismatch');
+          }
+        } catch (err) {
+          this.stats.securityBlockedCount += 1;
+          waiter.reject(new Error(`Relay manifest verification failed: ${err.message}`));
+          return;
+        }
+        waiter.resolve({
+          contentHash: waiter.expectedHash,
+          manifest: inner.manifest,
+          fromNodeId: dec.fromNodeId,
+        });
+        return;
+      }
+
+      case 'GET_NAME': {
+        const requestId = typeof inner.requestId === 'string' ? inner.requestId : null;
+        const rawName = typeof inner.name === 'string' ? inner.name.trim().toLowerCase() : '';
+        if (!replyOnionKey || !requestId) return;
+        if (this.operationMode !== 'full') {
+          this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+            kind: 'NAME_RES',
+            ok: false,
+            requestId,
+            name: rawName,
+            error: 'LIGHT_NODE_NO_FULL_CHAIN',
+          });
+          return;
+        }
+        const tipHeight = this._getChainHeight();
+        if (!isValidVirtualName(rawName)) {
+          this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+            kind: 'NAME_RES',
+            ok: true,
+            found: false,
+            requestId,
+            name: rawName,
+            tipHeight,
+          });
+          return;
+        }
+        const record = this.blockchain.resolveName(rawName);
+        if (!record) {
+          this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+            kind: 'NAME_RES',
+            ok: true,
+            found: false,
+            requestId,
+            name: rawName,
+            tipHeight,
+          });
+          return;
+        }
+        const block = this.blockchain.chain[record.blockIndex];
+        const tx = block && Array.isArray(block.transactions)
+          ? block.transactions.find((t) => t && t.id === record.txId)
+          : null;
+        const mp = block && tx ? computeMerkleProof(block.transactions, record.txId) : null;
+        if (!block || !tx || !mp) {
+          this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+            kind: 'NAME_RES',
+            ok: true,
+            found: false,
+            requestId,
+            name: rawName,
+            tipHeight,
+          });
+          return;
+        }
+        this._sendEncryptedRelayReply(peer, dec.fromNodeId, replyOnionKey, {
+          kind: 'NAME_RES',
+          ok: true,
+          found: true,
+          requestId,
+          name: rawName,
+          blockIndex: record.blockIndex,
+          txIndex: mp.txIndex,
+          tx: typeof tx.toJSON === 'function' ? tx.toJSON() : tx,
+          merkleProof: mp.proof,
+          tipHeight,
+        });
+        return;
+      }
+
+      case 'NAME_RES': {
+        const requestId = typeof inner.requestId === 'string' ? inner.requestId : null;
+        const waiter = requestId ? this.pendingRelayResponseWaiters.get(requestId) : null;
+        if (!waiter || waiter.expectedKind !== 'NAME_RES' || waiter.fromNodeId !== dec.fromNodeId) {
+          return;
+        }
+        this.pendingRelayResponseWaiters.delete(requestId);
+        clearTimeout(waiter.timer);
+        if (!inner.ok) {
+          waiter.reject(new Error(inner.error || 'NAME_RESOLUTION_FAILED'));
+          return;
+        }
+        if (inner.found === false) {
+          waiter.resolve({ found: false, tipHeight: inner.tipHeight ?? null });
+          return;
+        }
+        const proofName = typeof inner.name === 'string' ? inner.name.trim().toLowerCase() : '';
+        if (!proofName || proofName !== waiter.expectedName) {
+          this.stats.securityBlockedCount += 1;
+          waiter.reject(new Error('Relay NAME_RES domain name mismatch'));
+          return;
+        }
+        const applied = this.blockchain.applyVerifiedNameProof({
+          tx: inner.tx,
+          blockIndex: inner.blockIndex,
+          txIndex: inner.txIndex,
+          merkleProof: inner.merkleProof,
+        });
+        if (!applied || !applied.applied) {
+          this.stats.securityBlockedCount += 1;
+          waiter.reject(new Error((applied && applied.reason) || 'Invalid relay NAME_RES proof'));
+          return;
+        }
+        waiter.resolve({ found: true, record: applied.record });
+        return;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  _getTargetOnionKey(toNodeId) {
+    for (const p of this.peers.values()) {
+      if (!p.closed && p.handshaked && p.nodeId === toNodeId && validateOnionPublicKey(p.onionPublicKey)) {
+        return p.onionPublicKey;
+      }
+    }
+    const kp = this.knownPeers.get(toNodeId);
+    if (kp && validateOnionPublicKey(kp.onionPublicKey)) {
+      return kp.onionPublicKey;
+    }
+    return null;
+  }
+
+  _selectRelayPeerForTarget(toNodeId, relayNodeId = null) {
+    if (relayNodeId) {
+      for (const p of this.peers.values()) {
+        if (!p.closed && p.handshaked && p.nodeId === relayNodeId && p.operationMode !== 'light' && p.relayCapable !== false) {
+          return p;
+        }
+      }
+      return null;
+    }
+
+    const kp = this.knownPeers.get(toNodeId);
+    const viaList = kp && Array.isArray(kp.viaRelayNodeIds) ? kp.viaRelayNodeIds : [];
+    const connectedRelays = [];
+    for (const p of this.peers.values()) {
+      if (!p.closed && p.handshaked && p.operationMode !== 'light' && p.relayCapable !== false) {
+        connectedRelays.push(p);
+      }
+    }
+    connectedRelays.sort((a, b) => (a.rttMs ?? Infinity) - (b.rttMs ?? Infinity));
+
+    if (viaList.length > 0) {
+      const preferred = connectedRelays.find((p) => viaList.includes(p.nodeId));
+      if (preferred) return preferred;
+    }
+    return connectedRelays[0] || null;
+  }
+
+  async sendEncryptedViaRelay(
+    toNodeId,
+    bodyOrPayload,
+    { relayNodeId = null, timeoutMs = 10000, ttlMs = 300000 } = {}
+  ) {
+    if (typeof toNodeId !== 'string' || !NODE_ID_RE.test(toNodeId)) {
+      throw new Error('Invalid target toNodeId');
+    }
+    const targetOnionKey = this._getTargetOnionKey(toNodeId);
+    if (!targetOnionKey) {
+      throw new Error(`No verified onionPublicKey available for ${toNodeId}`);
+    }
+    const relayPeer = this._selectRelayPeerForTarget(toNodeId, relayNodeId);
+    if (!relayPeer) {
+      throw new Error(`No connected relay-capable peer available for ${toNodeId}`);
+    }
+
+    const innerPayload =
+      bodyOrPayload && typeof bodyOrPayload === 'object' && !Array.isArray(bodyOrPayload) && typeof bodyOrPayload.kind === 'string'
+        ? bodyOrPayload
+        : { kind: 'DIRECT_MSG', body: bodyOrPayload };
+
+    const envelope = encryptRelayEnvelope(innerPayload, targetOnionKey, this.wallet, {
+      toNodeId,
+      fromOnionPublicKey: this.onionPublicKey,
+      ttlMs,
+    });
+
+    const ack = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingRelayAckWaiters.delete(envelope.msgId)) {
+          reject(new Error(`Relay ACK timeout (${timeoutMs}ms)`));
+        }
+      }, timeoutMs);
+      timer.unref();
+
+      this.pendingRelayAckWaiters.set(envelope.msgId, {
+        peerId: relayPeer.id,
+        timer,
+        resolve,
+        reject,
+      });
+
+      const sent = this.sendToPeer(relayPeer, 'RELAY_SEND', { envelope });
+      if (!sent) {
+        this.pendingRelayAckWaiters.delete(envelope.msgId);
+        clearTimeout(timer);
+        reject(new Error('Failed to send RELAY_SEND to relay peer'));
+      }
+    });
+
+    return {
+      msgId: envelope.msgId,
+      toNodeId,
+      relayNodeId: relayPeer.nodeId,
+      status: ack.status,
+    };
+  }
+
+  _sendRelayRequestAndWait({ toNodeId, relayNodeId = null, timeoutMs = 10000, expectedKind, expectedHash = null, expectedName = null, makePayload }) {
+    const requestId = crypto.randomBytes(16).toString('hex');
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingRelayResponseWaiters.delete(requestId)) {
+          reject(new Error(`Relay ${expectedKind} timeout (${timeoutMs}ms)`));
+        }
+      }, timeoutMs);
+      timer.unref();
+
+      this.pendingRelayResponseWaiters.set(requestId, {
+        expectedKind,
+        fromNodeId: toNodeId,
+        expectedHash,
+        expectedName,
+        timer,
+        resolve,
+        reject,
+      });
+
+      this.sendEncryptedViaRelay(toNodeId, makePayload(requestId), { relayNodeId, timeoutMs }).catch((err) => {
+        if (this.pendingRelayResponseWaiters.delete(requestId)) {
+          clearTimeout(timer);
+          reject(err);
+        }
+      });
+    });
+  }
+
+  async requestChunkViaRelay(toNodeId, hash, { relayNodeId = null, timeoutMs = 10000 } = {}) {
+    assertSafeHash(hash, 'hash');
+    return this._sendRelayRequestAndWait({
+      toNodeId,
+      relayNodeId,
+      timeoutMs,
+      expectedKind: 'CHUNK_RES',
+      expectedHash: hash,
+      makePayload: (requestId) => ({ kind: 'GET_CHUNK', requestId, hash }),
+    });
+  }
+
+  async requestManifestViaRelay(toNodeId, contentHash, { relayNodeId = null, timeoutMs = 10000 } = {}) {
+    assertSafeHash(contentHash, 'contentHash');
+    return this._sendRelayRequestAndWait({
+      toNodeId,
+      relayNodeId,
+      timeoutMs,
+      expectedKind: 'MANIFEST_RES',
+      expectedHash: contentHash,
+      makePayload: (requestId) => ({ kind: 'GET_MANIFEST', requestId, contentHash }),
+    });
+  }
+
+  async resolveNameViaRelay(toNodeId, name, { relayNodeId = null, timeoutMs = 10000 } = {}) {
+    if (typeof name !== 'string') {
+      throw new Error('Domain name must be a string');
+    }
+    const norm = name.trim().toLowerCase();
+    if (!isValidVirtualName(norm)) {
+      throw new Error(`Invalid virtual domain name: ${name}`);
+    }
+    return this._sendRelayRequestAndWait({
+      toNodeId,
+      relayNodeId,
+      timeoutMs,
+      expectedKind: 'NAME_RES',
+      expectedName: norm,
+      makePayload: (requestId) => ({ kind: 'GET_NAME', requestId, name: norm }),
+    });
+  }
+
+  pollRelayMailbox(relayNodeId = null) {
+    let sent = 0;
+    for (const p of this.peers.values()) {
+      if (p.closed || !p.handshaked) continue;
+      if (relayNodeId && p.nodeId !== relayNodeId) continue;
+      if (!relayNodeId && (p.operationMode === 'light' || p.relayCapable === false)) continue;
+      if (this.sendToPeer(p, 'RELAY_POLL', {})) {
+        sent += 1;
+      }
+    }
+    return sent;
+  }
+
+  getReceivedRelayMessages() {
+    return this.receivedRelayMessages.map((m) => ({ ...m }));
+  }
+
+  getRelayStatus() {
+    this._pruneRelayMailbox(Date.now());
+    let mailboxMessages = 0;
+    for (const bucket of this.relayMailbox.values()) {
+      mailboxMessages += bucket.length;
+    }
+    return {
+      profile: this.profile,
+      operationMode: this.operationMode,
+      relayCapable: this.relayCapable,
+      mailboxPeers: this.relayMailbox.size,
+      mailboxMessages,
+      mailboxBytes: this._relayMailboxBytes,
+      maxMailboxPerPeer: this.maxMailboxPerPeer,
+      maxMailboxBytesPerPeer: this.maxMailboxBytesPerPeer,
+      maxMailboxTotalBytes: this.maxMailboxTotalBytes,
+      mailboxTtlMs: this.mailboxTtlMs,
+      seenRelayEnvelopes: this.seenRelayEnvelopeIds.size,
+      receivedMessageCount: this.receivedRelayMessages.length,
+      relayForwarded: this.stats.relayForwarded,
+      relayQueued: this.stats.relayQueued,
+      relayDelivered: this.stats.relayDelivered,
+      relayRejected: this.stats.relayRejected,
+      relayDroppedReplays: this.stats.relayDroppedReplays,
+    };
+  }
+
   getPeers() {
     const list = [];
     for (const peer of this.peers.values()) {
@@ -3511,6 +5359,14 @@ class P2PNode extends EventEmitter {
         nodeId: kp.nodeId,
         publicKey: kp.publicKey,
         onionPublicKey: kp.onionPublicKey || null,
+        onionKeyTimestamp: kp.onionKeyTimestamp || 0,
+        onionKeySignature: kp.onionKeySignature || null,
+        mode: kp.mode || 'full',
+        operationMode: kp.mode || 'full',
+        profile: kp.profile || 'pc',
+        relayCapable: kp.mode === 'light' ? false : Boolean(kp.relayCapable),
+        natBehind: typeof kp.natBehind === 'boolean' ? kp.natBehind : !kp.endpoint,
+        viaRelayNodeIds: Array.isArray(kp.viaRelayNodeIds) ? [...kp.viaRelayNodeIds] : [],
         chainHeight: kp.chainHeight,
         region: kp.region,
         rttMs: kp.rttMs,
@@ -3555,9 +5411,13 @@ class P2PNode extends EventEmitter {
   getStats() {
     this._pruneKnownPeers();
     this._pruneKnownGateways();
+    this._pruneRelayMailbox();
     return {
       nodeId: this.nodeId,
       publicKey: this.publicKey,
+      profile: this.profile,
+      operationMode: this.operationMode,
+      relayCapable: this.relayCapable,
       region: this.region,
       localMode: this.localMode,
       port: this.port,
@@ -3578,8 +5438,14 @@ class P2PNode extends EventEmitter {
       onionRelayed: this.stats.onionRelayed,
       onionServed: this.stats.onionServed,
       onionRejected: this.stats.onionRejected,
+      relayForwarded: this.stats.relayForwarded,
+      relayQueued: this.stats.relayQueued,
+      relayDelivered: this.stats.relayDelivered,
+      relayRejected: this.stats.relayRejected,
+      relayDroppedReplays: this.stats.relayDroppedReplays,
       onionPublicKey: this.onionPublicKey,
       chainHeight: this._getChainHeight(),
+      headerHeight: this._getHeaderHeight(),
     };
   }
 }
