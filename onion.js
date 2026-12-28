@@ -1,11 +1,19 @@
 'use strict';
 
 const crypto = require('crypto');
+const { deriveNodeId, verifySignature } = require('./wallet');
 
 const ONION_MAX_HOPS = 3;
 const ONION_MAX_CELL_BYTES = 512 * 1024;
 const ONION_MAX_REPLY_BYTES = 5 * 1024 * 1024;
+const RELAY_MAX_CIPHERTEXT_BYTES = 1024 * 1024;
+const RELAY_MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
+const RELAY_DEFAULT_TTL_MS = 300000;
+const RELAY_MAX_TTL_MS = 24 * 60 * 60 * 1000;
+const RELAY_HKDF_INFO = 'mi-chain-relay-e2e-v1';
 const HASH64_RE = /^[a-f0-9]{64}$/;
+const HEX24_RE = /^[a-f0-9]{24}$/;
+const HEX32_RE = /^[a-f0-9]{32}$/;
 const SAFE_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$/;
 const NODE_ID_RE = /^node-[a-f0-9]{16}$/;
 const BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -385,10 +393,374 @@ function selectOnionPath(candidates, targetNodeId = null, { maxHops = ONION_MAX_
   return shuffled.slice(0, maxHops);
 }
 
+function sha256Hex(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function deriveRelayKey(sharedSecret, ephPubDer) {
+  return Buffer.from(
+    crypto.hkdfSync(
+      'sha256',
+      sharedSecret,
+      ephPubDer,
+      Buffer.from(RELAY_HKDF_INFO, 'utf8'),
+      32
+    )
+  );
+}
+
+function getOnionPublicKeyHash(onionPublicKey) {
+  const { derBuf } = parseOnionPublicKey(onionPublicKey);
+  return sha256Hex(derBuf);
+}
+
+function getOnionPrivateKeyPublicHash(onionPrivateKey) {
+  const { keyObj } = parseOnionPrivateKey(onionPrivateKey);
+  const pubDer = crypto.createPublicKey(keyObj).export({ type: 'spki', format: 'der' });
+  return { keyObj, keyHash: sha256Hex(pubDer) };
+}
+
+function buildRelaySigningPayload(envelope) {
+  return {
+    v: 1,
+    type: 'RELAY_ENVELOPE',
+    msgId: envelope.msgId,
+    fromNodeId: envelope.fromNodeId,
+    fromPublicKey: envelope.fromPublicKey,
+    fromOnionPublicKey: envelope.fromOnionPublicKey ?? null,
+    toNodeId: envelope.toNodeId,
+    recipientKeyHash: envelope.recipientKeyHash,
+    timestamp: envelope.timestamp,
+    ttlMs: envelope.ttlMs,
+    ephPub: envelope.ephPub,
+    iv: envelope.iv,
+    authTag: envelope.authTag,
+    ciphertextHash: envelope.ciphertextHash,
+  };
+}
+
+function encryptRelayEnvelope(
+  plaintextObj,
+  recipientOnionPublicKey,
+  senderWallet,
+  {
+    toNodeId,
+    msgId = null,
+    fromOnionPublicKey = null,
+    ttlMs = RELAY_DEFAULT_TTL_MS,
+    timestamp = Date.now(),
+  } = {}
+) {
+  if (plaintextObj === undefined) {
+    throw new TypeError('plaintextObj must not be undefined');
+  }
+  if (
+    !senderWallet ||
+    typeof senderWallet !== 'object' ||
+    typeof senderWallet.publicKey !== 'string' ||
+    typeof senderWallet.sign !== 'function'
+  ) {
+    throw new TypeError('Valid senderWallet with publicKey and sign() is required');
+  }
+  if (typeof toNodeId !== 'string' || !NODE_ID_RE.test(toNodeId)) {
+    throw new Error('Valid target toNodeId is required');
+  }
+  if (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs <= 0 || ttlMs > RELAY_MAX_TTL_MS) {
+    throw new RangeError(`Invalid ttlMs: expected 1..${RELAY_MAX_TTL_MS}`);
+  }
+  if (typeof timestamp !== 'number' || !Number.isFinite(timestamp) || timestamp <= 0) {
+    throw new RangeError('Invalid timestamp');
+  }
+
+  let effectiveMsgId;
+  if (msgId !== null && msgId !== undefined) {
+    if (typeof msgId !== 'string' || msgId.length === 0 || msgId.length > 128 || /[\s\x00-\x1f\x7f]/.test(msgId)) {
+      throw new Error('Invalid msgId');
+    }
+    effectiveMsgId = msgId;
+  } else {
+    effectiveMsgId = crypto.randomBytes(16).toString('hex');
+  }
+
+  let normalizedFromOnionPub = null;
+  if (fromOnionPublicKey !== null && fromOnionPublicKey !== undefined) {
+    const parsedFrom = parseOnionPublicKey(fromOnionPublicKey);
+    normalizedFromOnionPub = typeof fromOnionPublicKey === 'string'
+      ? fromOnionPublicKey.trim()
+      : parsedFrom.derBuf.toString('base64');
+  }
+
+  const fromNodeId = deriveNodeId(senderWallet.publicKey);
+  const { keyObj: recipientPubObj, derBuf: recipientPubDer } = parseOnionPublicKey(recipientOnionPublicKey);
+  const recipientKeyHash = sha256Hex(recipientPubDer);
+
+  const plaintextJson = JSON.stringify(plaintextObj);
+  if (plaintextJson === undefined) {
+    throw new TypeError('plaintextObj must be JSON-serializable');
+  }
+  const plaintextBuf = Buffer.from(plaintextJson, 'utf8');
+  if (plaintextBuf.length > RELAY_MAX_CIPHERTEXT_BYTES) {
+    plaintextBuf.fill(0);
+    throw new Error(`Relay payload exceeds limit (${plaintextBuf.length} > ${RELAY_MAX_CIPHERTEXT_BYTES})`);
+  }
+
+  const eph = crypto.generateKeyPairSync('x25519', {
+    publicKeyEncoding: { type: 'spki', format: 'der' },
+  });
+  const sharedSecret = crypto.diffieHellman({
+    privateKey: eph.privateKey,
+    publicKey: recipientPubObj,
+  });
+  const encKey = deriveRelayKey(sharedSecret, eph.publicKey);
+  sharedSecret.fill(0);
+
+  let ciphertext;
+  let iv;
+  let authTag;
+  try {
+    iv = crypto.randomBytes(12);
+    const cipher = crypto.createCipheriv('aes-256-gcm', encKey, iv);
+    ciphertext = Buffer.concat([cipher.update(plaintextBuf), cipher.final()]);
+    authTag = cipher.getAuthTag();
+  } finally {
+    encKey.fill(0);
+    plaintextBuf.fill(0);
+  }
+
+  if (ciphertext.length > RELAY_MAX_CIPHERTEXT_BYTES) {
+    throw new Error(`Relay ciphertext exceeds limit (${ciphertext.length} > ${RELAY_MAX_CIPHERTEXT_BYTES})`);
+  }
+
+  const ciphertextHash = sha256Hex(ciphertext);
+  const signingPayload = {
+    v: 1,
+    type: 'RELAY_ENVELOPE',
+    msgId: effectiveMsgId,
+    fromNodeId,
+    fromPublicKey: senderWallet.publicKey,
+    fromOnionPublicKey: normalizedFromOnionPub,
+    toNodeId,
+    recipientKeyHash,
+    timestamp,
+    ttlMs,
+    ephPub: eph.publicKey.toString('base64'),
+    iv: iv.toString('hex'),
+    authTag: authTag.toString('hex'),
+    ciphertextHash,
+  };
+
+  const signature = senderWallet.sign(signingPayload);
+  return {
+    ...signingPayload,
+    data: ciphertext.toString('base64'),
+    signature,
+  };
+}
+
+function verifyRelayEnvelopeOuter(envelope, { now = Date.now() } = {}) {
+  if (!envelope || typeof envelope !== 'object' || Array.isArray(envelope)) {
+    return { valid: false, reason: 'Relay envelope must be an object' };
+  }
+  if (envelope.v !== 1 || envelope.type !== 'RELAY_ENVELOPE') {
+    return { valid: false, reason: 'Unsupported relay envelope version or type' };
+  }
+  if (
+    typeof envelope.msgId !== 'string' ||
+    envelope.msgId.length === 0 ||
+    envelope.msgId.length > 128 ||
+    /[\s\x00-\x1f\x7f]/.test(envelope.msgId)
+  ) {
+    return { valid: false, reason: 'Invalid relay envelope msgId' };
+  }
+  if (typeof envelope.fromNodeId !== 'string' || !NODE_ID_RE.test(envelope.fromNodeId)) {
+    return { valid: false, reason: 'Invalid relay envelope fromNodeId' };
+  }
+  if (typeof envelope.toNodeId !== 'string' || !NODE_ID_RE.test(envelope.toNodeId)) {
+    return { valid: false, reason: 'Invalid relay envelope toNodeId' };
+  }
+  if (typeof envelope.fromPublicKey !== 'string' || envelope.fromPublicKey.trim().length === 0) {
+    return { valid: false, reason: 'Missing relay envelope fromPublicKey' };
+  }
+  let derivedFrom;
+  try {
+    derivedFrom = deriveNodeId(envelope.fromPublicKey);
+  } catch {
+    return { valid: false, reason: 'Malformed relay envelope fromPublicKey' };
+  }
+  if (derivedFrom !== envelope.fromNodeId) {
+    return { valid: false, reason: 'Relay envelope fromNodeId does not match fromPublicKey' };
+  }
+
+  if (envelope.fromOnionPublicKey !== null && envelope.fromOnionPublicKey !== undefined) {
+    if (!validateOnionPublicKey(envelope.fromOnionPublicKey)) {
+      return { valid: false, reason: 'Invalid relay envelope fromOnionPublicKey' };
+    }
+  }
+
+  if (typeof envelope.recipientKeyHash !== 'string' || !HASH64_RE.test(envelope.recipientKeyHash)) {
+    return { valid: false, reason: 'Invalid relay envelope recipientKeyHash' };
+  }
+  if (typeof envelope.ciphertextHash !== 'string' || !HASH64_RE.test(envelope.ciphertextHash)) {
+    return { valid: false, reason: 'Invalid relay envelope ciphertextHash' };
+  }
+  if (typeof envelope.iv !== 'string' || !HEX24_RE.test(envelope.iv)) {
+    return { valid: false, reason: 'Invalid relay envelope iv' };
+  }
+  if (typeof envelope.authTag !== 'string' || !HEX32_RE.test(envelope.authTag)) {
+    return { valid: false, reason: 'Invalid relay envelope authTag' };
+  }
+  if (!validateOnionPublicKey(envelope.ephPub)) {
+    return { valid: false, reason: 'Invalid relay envelope ephPub' };
+  }
+
+  if (typeof envelope.timestamp !== 'number' || !Number.isFinite(envelope.timestamp) || envelope.timestamp <= 0) {
+    return { valid: false, reason: 'Invalid relay envelope timestamp' };
+  }
+  if (
+    typeof envelope.ttlMs !== 'number' ||
+    !Number.isFinite(envelope.ttlMs) ||
+    envelope.ttlMs <= 0 ||
+    envelope.ttlMs > RELAY_MAX_TTL_MS
+  ) {
+    return { valid: false, reason: 'Invalid relay envelope ttlMs' };
+  }
+  if (Math.abs(now - envelope.timestamp) > RELAY_MAX_CLOCK_SKEW_MS) {
+    return { valid: false, reason: 'Relay envelope timestamp skew exceeds 5 minutes' };
+  }
+  if (now > envelope.timestamp + envelope.ttlMs) {
+    return { valid: false, reason: 'Relay envelope has expired' };
+  }
+
+  if (!isValidBase64(envelope.data)) {
+    return { valid: false, reason: 'Invalid relay envelope ciphertext encoding' };
+  }
+  const ciphertextBuf = Buffer.from(envelope.data, 'base64');
+  if (ciphertextBuf.length > RELAY_MAX_CIPHERTEXT_BYTES) {
+    return {
+      valid: false,
+      reason: `Relay ciphertext exceeds limit (${ciphertextBuf.length} > ${RELAY_MAX_CIPHERTEXT_BYTES})`,
+    };
+  }
+  if (sha256Hex(ciphertextBuf) !== envelope.ciphertextHash) {
+    return { valid: false, reason: 'Relay envelope ciphertextHash mismatch' };
+  }
+
+  if (typeof envelope.signature !== 'string' || envelope.signature.length === 0) {
+    return { valid: false, reason: 'Missing relay envelope signature' };
+  }
+  const signingPayload = buildRelaySigningPayload(envelope);
+  if (!verifySignature(envelope.fromPublicKey, signingPayload, envelope.signature)) {
+    return { valid: false, reason: 'Invalid relay envelope signature' };
+  }
+
+  return {
+    valid: true,
+    reason: null,
+    msgId: envelope.msgId,
+    fromNodeId: envelope.fromNodeId,
+    fromPublicKey: envelope.fromPublicKey,
+    fromOnionPublicKey: envelope.fromOnionPublicKey ?? null,
+    toNodeId: envelope.toNodeId,
+    recipientKeyHash: envelope.recipientKeyHash,
+    timestamp: envelope.timestamp,
+    ttlMs: envelope.ttlMs,
+    expiresAt: envelope.timestamp + envelope.ttlMs,
+  };
+}
+
+function decryptRelayEnvelope(
+  envelope,
+  recipientOnionPrivateKey,
+  { prevOnionPrivateKey = null, knownPublicKey = null, now = Date.now() } = {}
+) {
+  const outer = verifyRelayEnvelopeOuter(envelope, { now });
+  if (!outer.valid) {
+    return { valid: false, reason: outer.reason };
+  }
+
+  if (knownPublicKey !== null && knownPublicKey !== undefined) {
+    if (envelope.fromPublicKey !== knownPublicKey) {
+      return {
+        valid: false,
+        reason: 'Relay envelope sender publicKey does not match pinned knownPublicKey',
+      };
+    }
+  }
+
+  const candidatePrivKeys = [];
+  if (recipientOnionPrivateKey !== null && recipientOnionPrivateKey !== undefined) {
+    candidatePrivKeys.push(recipientOnionPrivateKey);
+  }
+  if (prevOnionPrivateKey !== null && prevOnionPrivateKey !== undefined) {
+    candidatePrivKeys.push(prevOnionPrivateKey);
+  }
+
+  if (candidatePrivKeys.length === 0) {
+    return { valid: false, reason: 'Recipient onion private key is required' };
+  }
+
+  let ephPubObj;
+  let ephPubDer;
+  try {
+    ({ keyObj: ephPubObj, derBuf: ephPubDer } = parseOnionPublicKey(envelope.ephPub));
+  } catch (err) {
+    return { valid: false, reason: err.message };
+  }
+
+  let matchedKey = false;
+  let lastError = 'Envelope recipientKeyHash does not match recipient onion key';
+
+  for (const privKey of candidatePrivKeys) {
+    let privObj;
+    let keyHash;
+    try {
+      ({ keyObj: privObj, keyHash } = getOnionPrivateKeyPublicHash(privKey));
+    } catch (err) {
+      lastError = err.message;
+      continue;
+    }
+
+    if (keyHash !== envelope.recipientKeyHash) {
+      continue;
+    }
+
+    matchedKey = true;
+    const sharedSecret = crypto.diffieHellman({
+      privateKey: privObj,
+      publicKey: ephPubObj,
+    });
+    const decKey = deriveRelayKey(sharedSecret, ephPubDer);
+    sharedSecret.fill(0);
+
+    try {
+      const payload = decryptAesGcmJson(envelope, decKey, RELAY_MAX_CIPHERTEXT_BYTES);
+      return {
+        valid: true,
+        fromNodeId: envelope.fromNodeId,
+        fromPublicKey: envelope.fromPublicKey,
+        fromOnionPublicKey: envelope.fromOnionPublicKey ?? null,
+        msgId: envelope.msgId,
+        timestamp: envelope.timestamp,
+        payload,
+      };
+    } catch (err) {
+      lastError = `Relay envelope decryption failed: ${err.message}`;
+    } finally {
+      decKey.fill(0);
+    }
+  }
+
+  return {
+    valid: false,
+    reason: matchedKey ? lastError : 'Envelope recipientKeyHash does not match recipient onion key',
+  };
+}
+
 module.exports = {
   ONION_MAX_HOPS,
   ONION_MAX_CELL_BYTES,
   ONION_MAX_REPLY_BYTES,
+  RELAY_MAX_CIPHERTEXT_BYTES,
   ALLOWED_ONION_REQUEST_TYPES,
   generateOnionKeyPair,
   validateOnionPublicKey,
@@ -398,4 +770,7 @@ module.exports = {
   unwrapOnionReply,
   selectOnionPath,
   validateOnionExitRequest,
+  encryptRelayEnvelope,
+  verifyRelayEnvelopeOuter,
+  decryptRelayEnvelope,
 };
