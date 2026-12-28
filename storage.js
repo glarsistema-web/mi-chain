@@ -6,6 +6,10 @@ const path = require('path');
 const { hashData } = require('./wallet');
 
 const DEFAULT_CHUNK_SIZE = 65536;
+const DEFAULT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const DEFAULT_CACHE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_CACHE_MAX_ENTRIES = 512;
+const VALID_STORAGE_MODES = new Set(['full', 'light']);
 const ALGORITHM = 'aes-256-gcm';
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
@@ -369,16 +373,33 @@ function validateManifest(manifest) {
 }
 
 class DistributedStorage {
-  constructor({ storageDir, chunkSize = DEFAULT_CHUNK_SIZE } = {}) {
+  constructor({
+    storageDir,
+    chunkSize = DEFAULT_CHUNK_SIZE,
+    mode = 'full',
+    cacheMaxBytes = DEFAULT_CACHE_MAX_BYTES,
+    cacheTtlMs = DEFAULT_CACHE_TTL_MS,
+    cacheMaxEntries = DEFAULT_CACHE_MAX_ENTRIES,
+  } = {}) {
     if (typeof storageDir !== 'string' || storageDir.trim().length === 0 || storageDir.includes('\0')) {
       throw new Error('DistributedStorage requires a valid non-empty storageDir string');
     }
     assertPositiveInteger(chunkSize, 'chunkSize');
+    if (!VALID_STORAGE_MODES.has(mode)) {
+      throw new Error(`Invalid storage mode: expected "full" or "light", got ${mode}`);
+    }
+    assertPositiveInteger(cacheMaxBytes, 'cacheMaxBytes');
+    assertPositiveInteger(cacheTtlMs, 'cacheTtlMs');
+    assertPositiveInteger(cacheMaxEntries, 'cacheMaxEntries');
 
     this.storageDir = path.resolve(storageDir);
     this.chunksDir = path.join(this.storageDir, 'chunks');
     this.manifestsDir = path.join(this.storageDir, 'manifests');
     this.chunkSize = chunkSize;
+    this.mode = mode;
+    this.cacheMaxBytes = cacheMaxBytes;
+    this.cacheTtlMs = cacheTtlMs;
+    this.cacheMaxEntries = cacheMaxEntries;
 
     // Reject symlinks/junctions before creating or traversing directories
     assertExistingDirNotSymlink(this.storageDir);
@@ -405,8 +426,262 @@ class DistributedStorage {
       throw new Error('manifests directory escapes storageDir');
     }
 
+    this._chunkCache = new Map();
+    this._manifestCache = new Map();
+    this._pinnedManifests = new Map();
+    this._cacheBytes = 0;
+    this._cacheStats = {
+      hits: 0,
+      misses: 0,
+      evictions: 0,
+    };
+
     this._manifestChunkRefs = new Set();
     this._refreshManifestChunkRefs();
+  }
+
+  setMode(mode) {
+    if (!VALID_STORAGE_MODES.has(mode)) {
+      throw new Error(`Invalid storage mode: expected "full" or "light", got ${mode}`);
+    }
+    this.mode = mode;
+    return this.mode;
+  }
+
+  pinManifest(contentHash) {
+    assertSafeHash(contentHash, 'contentHash');
+    const next = (this._pinnedManifests.get(contentHash) || 0) + 1;
+    this._pinnedManifests.set(contentHash, next);
+    const cached = this._manifestCache.get(contentHash);
+    if (cached) {
+      cached.expiresAt = Date.now() + this.cacheTtlMs;
+      this._manifestCache.delete(contentHash);
+      this._manifestCache.set(contentHash, cached);
+    }
+    return next;
+  }
+
+  unpinManifest(contentHash) {
+    assertSafeHash(contentHash, 'contentHash');
+    const current = this._pinnedManifests.get(contentHash) || 0;
+    if (current <= 1) {
+      this._pinnedManifests.delete(contentHash);
+      return 0;
+    }
+    const next = current - 1;
+    this._pinnedManifests.set(contentHash, next);
+    return next;
+  }
+
+  _evictOldestChunk() {
+    const oldestKey = this._chunkCache.keys().next().value;
+    if (oldestKey === undefined) return false;
+    const entry = this._chunkCache.get(oldestKey);
+    this._chunkCache.delete(oldestKey);
+    this._cacheBytes = Math.max(0, this._cacheBytes - entry.size);
+    this._cacheStats.evictions += 1;
+    return true;
+  }
+
+  _evictOldestUnpinnedManifest() {
+    for (const [key, entry] of this._manifestCache.entries()) {
+      if (this._pinnedManifests.has(key)) {
+        continue;
+      }
+      this._manifestCache.delete(key);
+      this._cacheBytes = Math.max(0, this._cacheBytes - entry.size);
+      this._cacheStats.evictions += 1;
+      return true;
+    }
+    return false;
+  }
+
+  pruneCache(now = Date.now()) {
+    let evictedChunks = 0;
+    let evictedManifests = 0;
+
+    for (const [hash, entry] of this._chunkCache.entries()) {
+      if (entry.expiresAt <= now) {
+        this._chunkCache.delete(hash);
+        this._cacheBytes = Math.max(0, this._cacheBytes - entry.size);
+        this._cacheStats.evictions += 1;
+        evictedChunks += 1;
+      }
+    }
+
+    for (const [contentHash, entry] of this._manifestCache.entries()) {
+      if (this._pinnedManifests.has(contentHash)) {
+        continue;
+      }
+      if (entry.expiresAt <= now) {
+        this._manifestCache.delete(contentHash);
+        this._cacheBytes = Math.max(0, this._cacheBytes - entry.size);
+        this._cacheStats.evictions += 1;
+        evictedManifests += 1;
+      }
+    }
+
+    return { evictedChunks, evictedManifests };
+  }
+
+  clearCache() {
+    this._chunkCache.clear();
+    this._manifestCache.clear();
+    this._cacheBytes = 0;
+  }
+
+  getCacheStats() {
+    this.pruneCache(Date.now());
+    return {
+      mode: this.mode,
+      chunkCount: this._chunkCache.size,
+      manifestCount: this._manifestCache.size,
+      totalBytes: this._cacheBytes,
+      maxBytes: this.cacheMaxBytes,
+      ttlMs: this.cacheTtlMs,
+      maxEntries: this.cacheMaxEntries,
+      hits: this._cacheStats.hits,
+      misses: this._cacheStats.misses,
+      evictions: this._cacheStats.evictions,
+    };
+  }
+
+  cacheChunk(hash, dataBuffer) {
+    assertSafeHash(hash, 'chunk hash');
+    if (!Buffer.isBuffer(dataBuffer)) {
+      throw new TypeError('cacheChunk expects a Buffer as dataBuffer');
+    }
+
+    const actualHash = sha256(dataBuffer);
+    if (actualHash !== hash) {
+      throw new Error(`Chunk hash mismatch: expected ${hash}, got ${actualHash}`);
+    }
+
+    const bufCopy = Buffer.from(dataBuffer);
+    if (bufCopy.length > this.cacheMaxBytes) {
+      throw new Error(`Chunk size (${bufCopy.length}) exceeds cacheMaxBytes (${this.cacheMaxBytes})`);
+    }
+
+    const now = Date.now();
+    this.pruneCache(now);
+
+    const existing = this._chunkCache.get(hash);
+    if (existing) {
+      this._chunkCache.delete(hash);
+      this._cacheBytes = Math.max(0, this._cacheBytes - existing.size);
+    }
+
+    while (this._chunkCache.size >= this.cacheMaxEntries) {
+      if (!this._evictOldestChunk()) break;
+    }
+
+    while (this._cacheBytes + bufCopy.length > this.cacheMaxBytes) {
+      if (this._evictOldestChunk()) continue;
+      if (this._evictOldestUnpinnedManifest()) continue;
+      throw new Error('Cache capacity exceeded by pinned manifests');
+    }
+
+    this._chunkCache.set(hash, {
+      buffer: bufCopy,
+      size: bufCopy.length,
+      expiresAt: now + this.cacheTtlMs,
+    });
+    this._cacheBytes += bufCopy.length;
+
+    return {
+      hash,
+      size: bufCopy.length,
+      deduplicated: Boolean(existing),
+      stored: false,
+      cached: true,
+    };
+  }
+
+  cacheManifest(contentHash, manifest) {
+    assertSafeHash(contentHash, 'contentHash');
+    validateManifest(manifest);
+    const actualHash = assertSafeHash(hashData(manifest), 'contentHash');
+    if (actualHash !== contentHash) {
+      throw new Error(`Manifest contentHash mismatch: expected ${contentHash}, got ${actualHash}`);
+    }
+
+    const manifestCopy = JSON.parse(JSON.stringify(manifest));
+    const entrySize = Buffer.byteLength(JSON.stringify(manifestCopy), 'utf8');
+    if (entrySize > this.cacheMaxBytes) {
+      throw new Error(`Manifest size (${entrySize}) exceeds cacheMaxBytes (${this.cacheMaxBytes})`);
+    }
+
+    const now = Date.now();
+    this.pruneCache(now);
+
+    const existing = this._manifestCache.get(contentHash);
+    if (existing) {
+      this._manifestCache.delete(contentHash);
+      this._cacheBytes = Math.max(0, this._cacheBytes - existing.size);
+    }
+
+    while (this._manifestCache.size >= this.cacheMaxEntries) {
+      if (!this._evictOldestUnpinnedManifest()) {
+        throw new Error('Manifest cache capacity exceeded by pinned manifests');
+      }
+    }
+
+    while (this._cacheBytes + entrySize > this.cacheMaxBytes) {
+      if (this._evictOldestUnpinnedManifest()) continue;
+      if (this._evictOldestChunk()) continue;
+      throw new Error('Cache capacity exceeded by pinned manifests');
+    }
+
+    this._manifestCache.set(contentHash, {
+      manifest: manifestCopy,
+      size: entrySize,
+      expiresAt: now + this.cacheTtlMs,
+    });
+    this._cacheBytes += entrySize;
+
+    return {
+      contentHash,
+      manifest: JSON.parse(JSON.stringify(manifestCopy)),
+      cached: true,
+    };
+  }
+
+  _getCachedChunk(hash, { countStats = false } = {}) {
+    const now = Date.now();
+    this.pruneCache(now);
+    const entry = this._chunkCache.get(hash);
+    if (!entry) {
+      return null;
+    }
+    const actualHash = sha256(entry.buffer);
+    if (actualHash !== hash) {
+      this._chunkCache.delete(hash);
+      this._cacheBytes = Math.max(0, this._cacheBytes - entry.size);
+      throw new Error(`Corrupted cached chunk ${hash}: SHA-256 mismatch (got ${actualHash})`);
+    }
+    entry.expiresAt = now + this.cacheTtlMs;
+    this._chunkCache.delete(hash);
+    this._chunkCache.set(hash, entry);
+    if (countStats) {
+      this._cacheStats.hits += 1;
+    }
+    return Buffer.from(entry.buffer);
+  }
+
+  _getCachedManifest(contentHash, { countStats = false } = {}) {
+    const now = Date.now();
+    this.pruneCache(now);
+    const entry = this._manifestCache.get(contentHash);
+    if (!entry) {
+      return null;
+    }
+    entry.expiresAt = now + this.cacheTtlMs;
+    this._manifestCache.delete(contentHash);
+    this._manifestCache.set(contentHash, entry);
+    if (countStats) {
+      this._cacheStats.hits += 1;
+    }
+    return JSON.parse(JSON.stringify(entry.manifest));
   }
 
   _assertDirsSafe() {
@@ -512,12 +787,36 @@ class DistributedStorage {
     }
   }
 
+  _readDiskManifest(contentHash) {
+    const manifestPath = this._manifestPath(contentHash);
+    const rawBuf = this._safeReadFile(manifestPath, this._realManifestsDir);
+    if (rawBuf === null) {
+      return null;
+    }
+
+    let manifest;
+    try {
+      manifest = JSON.parse(rawBuf.toString('utf8'));
+    } catch (err) {
+      throw new Error(`Corrupted manifest ${contentHash}: invalid JSON`, { cause: err });
+    }
+
+    validateManifest(manifest);
+    const actualHash = hashData(manifest);
+    if (actualHash !== contentHash) {
+      throw new Error(
+        `Corrupted manifest ${contentHash}: contentHash mismatch (got ${actualHash})`
+      );
+    }
+    return manifest;
+  }
+
   _refreshManifestChunkRefs() {
     const refs = new Set();
     const hashes = this.listManifests();
     for (const contentHash of hashes) {
       try {
-        const manifest = this.getManifest(contentHash);
+        const manifest = this._readDiskManifest(contentHash);
         if (manifest) {
           for (const entry of manifest.chunks) {
             refs.add(entry.hash);
@@ -533,6 +832,14 @@ class DistributedStorage {
 
   isChunkReferencedByManifest(hash) {
     assertSafeHash(hash, 'chunk hash');
+    this.pruneCache(Date.now());
+    for (const entry of this._manifestCache.values()) {
+      for (const chunk of entry.manifest.chunks) {
+        if (chunk.hash === hash) {
+          return true;
+        }
+      }
+    }
     if (this._manifestChunkRefs.has(hash)) {
       return true;
     }
@@ -551,7 +858,7 @@ class DistributedStorage {
     return this.getChunk(hash);
   }
 
-  writeNetworkChunk(hash, dataBuffer, { requireInManifest = false } = {}) {
+  writeNetworkChunk(hash, dataBuffer, { requireInManifest = false, temporary = false } = {}) {
     assertSafeHash(hash, 'chunk hash');
     if (!Buffer.isBuffer(dataBuffer)) {
       throw new TypeError('writeNetworkChunk expects a Buffer as dataBuffer');
@@ -561,6 +868,9 @@ class DistributedStorage {
       const err = new Error(`Network chunk write denied: ${hash} is not referenced by any known manifest`);
       err.code = 'CHUNK_NOT_IN_MANIFEST';
       throw err;
+    }
+    if (temporary === true || this.mode === 'light') {
+      return this.cacheChunk(hash, dataBuffer);
     }
     return this.saveChunk(hash, dataBuffer);
   }
@@ -665,15 +975,31 @@ class DistributedStorage {
   }
 
   hasChunk(hash) {
+    assertSafeHash(hash, 'chunk hash');
+    this.pruneCache(Date.now());
+    if (this._chunkCache.has(hash)) {
+      return true;
+    }
     const chunkPath = this._chunkPath(hash);
     return this._safeFileExists(chunkPath, this._realChunksDir);
   }
 
   getChunk(hash) {
+    assertSafeHash(hash, 'chunk hash');
+    const cached = this._getCachedChunk(hash, { countStats: true });
+    if (cached !== null) {
+      return cached;
+    }
+
     const chunkPath = this._chunkPath(hash);
     const data = this._safeReadFile(chunkPath, this._realChunksDir);
     if (data === null) {
+      this._cacheStats.misses += 1;
       return null;
+    }
+
+    if (this.mode === 'light') {
+      this._cacheStats.misses += 1;
     }
 
     const actualHash = sha256(data);
@@ -722,30 +1048,29 @@ class DistributedStorage {
   }
 
   getManifest(contentHash) {
-    const manifestPath = this._manifestPath(contentHash);
-    const rawBuf = this._safeReadFile(manifestPath, this._realManifestsDir);
-    if (rawBuf === null) {
+    assertSafeHash(contentHash, 'contentHash');
+    const cached = this._getCachedManifest(contentHash, { countStats: true });
+    if (cached !== null) {
+      return cached;
+    }
+
+    const manifest = this._readDiskManifest(contentHash);
+    if (manifest === null) {
+      this._cacheStats.misses += 1;
       return null;
     }
-
-    let manifest;
-    try {
-      manifest = JSON.parse(rawBuf.toString('utf8'));
-    } catch (err) {
-      throw new Error(`Corrupted manifest ${contentHash}: invalid JSON`, { cause: err });
-    }
-
-    validateManifest(manifest);
-    const actualHash = hashData(manifest);
-    if (actualHash !== contentHash) {
-      throw new Error(
-        `Corrupted manifest ${contentHash}: contentHash mismatch (got ${actualHash})`
-      );
+    if (this.mode === 'light') {
+      this._cacheStats.misses += 1;
     }
     return manifest;
   }
 
   hasManifest(contentHash) {
+    assertSafeHash(contentHash, 'contentHash');
+    this.pruneCache(Date.now());
+    if (this._manifestCache.has(contentHash)) {
+      return true;
+    }
     const manifestPath = this._manifestPath(contentHash);
     return this._safeFileExists(manifestPath, this._realManifestsDir);
   }
@@ -936,6 +1261,10 @@ class DistributedStorage {
 module.exports = {
   DistributedStorage,
   DEFAULT_CHUNK_SIZE,
+  DEFAULT_CACHE_MAX_BYTES,
+  DEFAULT_CACHE_TTL_MS,
+  DEFAULT_CACHE_MAX_ENTRIES,
+  validateManifest,
   generateEncryptionKey,
   encryptBuffer,
   decryptBuffer,
