@@ -2,6 +2,7 @@
 data/
 wallet.json
 chain.json
+headers.json
 profile-keys.json
 *.pid
 *.log
