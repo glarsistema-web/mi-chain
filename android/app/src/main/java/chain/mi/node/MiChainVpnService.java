@@ -49,9 +49,15 @@ public final class MiChainVpnService extends VpnService {
     public static final String ACTION_STOP = "chain.mi.node.ACTION_STOP";
     public static final String ACTION_RECONNECT = "chain.mi.node.ACTION_RECONNECT";
     public static final String PREFS_NAME = "mi_chain_prefs";
-    public static final String KEY_BOOTSTRAP = "bootstrap";
-    public static final String KEY_LOCAL_MODE = "local_mode";
+    public static final String KEY_PAIRING_TOKEN = "pairing_token";
     public static final String KEY_HYBRID_MODE = "hybrid_mode";
+
+    /**
+     * Built-in encrypted TLS seed list (wss:// or chain:// tokens).
+     * Populate when a public Mi-Chain relay/seed domain with TLS is live so
+     * fresh installs auto-connect with zero user configuration.
+     */
+    private static final String[] DEFAULT_ENCRYPTED_SEEDS = new String[]{};
 
     public static final String TUN_CLIENT_IP = "10.255.255.1";
     public static final String TUN_DNS_IP = "10.255.255.2";
@@ -109,22 +115,38 @@ public final class MiChainVpnService extends VpnService {
 
     private void applyPrefsToRunningEngine() {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        String bootstrap = prefs.getString(KEY_BOOTSTRAP, "");
-        boolean localMode = prefs.getBoolean(KEY_LOCAL_MODE, false);
+        String token = prefs.getString(KEY_PAIRING_TOKEN, "");
         String hybridMode = prefs.getString(KEY_HYBRID_MODE, HybridModePolicy.MODE_AUTO);
-        JoinToken joined;
-        try {
-            joined = JoinToken.parse(bootstrap);
-        } catch (Exception ignored) {
-            joined = JoinToken.parse("");
-        }
+        JoinToken joined = parseEncryptedTargets(token);
         P2PNodeEngine eng = this.engine;
         if (eng == null) return;
-        eng.setLocalMode(localMode);
+        eng.setLocalMode(false); // Strictly encrypted wss:// only in production Android app.
         eng.setBootstrapTargets(joined.peers);
         eng.updateHybridState(HybridModePolicy.PROFILE_MOBILE, hybridMode, detectCharging(), detectNetworkType());
         eng.triggerReconnectNow();
         refreshStatus();
+    }
+
+    private static JoinToken parseEncryptedTargets(String rawToken) {
+        StringBuilder combined = new StringBuilder();
+        if (rawToken != null && !rawToken.trim().isEmpty()) {
+            String t = rawToken.trim();
+            // Purge any legacy plaintext ws:// configuration.
+            if (!t.toLowerCase().startsWith("ws://")) {
+                combined.append(t);
+            }
+        }
+        if (combined.length() == 0 && DEFAULT_ENCRYPTED_SEEDS.length > 0) {
+            for (int i = 0; i < DEFAULT_ENCRYPTED_SEEDS.length; i++) {
+                if (i > 0) combined.append(',');
+                combined.append(DEFAULT_ENCRYPTED_SEEDS[i]);
+            }
+        }
+        try {
+            return JoinToken.parse(combined.toString());
+        } catch (Exception ignored) {
+            return JoinToken.parse("");
+        }
     }
 
     private void startAll() {
@@ -134,23 +156,17 @@ public final class MiChainVpnService extends VpnService {
         persistPool = Executors.newSingleThreadExecutor();
 
         createNotificationChannel();
-        startForegroundCompat(buildNotification("Iniciando nodo Mi-Chain..."));
+        startForegroundCompat(buildNotification("Iniciando nodo cifrado Mi-Chain..."));
 
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        String bootstrap = prefs.getString(KEY_BOOTSTRAP, "");
-        boolean localMode = prefs.getBoolean(KEY_LOCAL_MODE, false);
+        String token = prefs.getString(KEY_PAIRING_TOKEN, "");
         String hybridMode = prefs.getString(KEY_HYBRID_MODE, HybridModePolicy.MODE_AUTO);
 
         File dataDir = getFilesDir();
         Wallet wallet = Wallet.loadOrCreate(new File(dataDir, "wallet.json"));
         activeWallet = wallet;
 
-        JoinToken joined;
-        try {
-            joined = JoinToken.parse(bootstrap);
-        } catch (Exception ignored) {
-            joined = JoinToken.parse("");
-        }
+        JoinToken joined = parseEncryptedTargets(token);
 
         ChainCore chain = new ChainCore(
                 joined.networkId != null ? joined.networkId : ChainCore.DEFAULT_NETWORK_ID,
@@ -159,7 +175,8 @@ public final class MiChainVpnService extends VpnService {
         );
         chain.loadFromDirectory(dataDir);
 
-        engine = new P2PNodeEngine(wallet, chain, this::protectSocket, localMode);
+        // Strictly encrypted P2P (localMode=false blocks plaintext ws:// and private IP leaks).
+        engine = new P2PNodeEngine(wallet, chain, this::protectSocket, false);
         engine.setBootstrapTargets(joined.peers);
         engine.setStatusListener(this::refreshStatus);
         engine.setPersistListener(() -> {

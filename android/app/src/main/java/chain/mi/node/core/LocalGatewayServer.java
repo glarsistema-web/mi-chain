@@ -288,28 +288,31 @@ public final class LocalGatewayServer {
 
         StringBuilder blkRows = new StringBuilder();
         SimpleDateFormat fmt = new SimpleDateFormat("HH:mm:ss", Locale.US);
-        List<Map<String, Object>> recents = engine.chain.getRecentBlocksSummary(8);
+        List<Map<String, Object>> recents = engine.chain.getRecentBlocksSummary(10, engine.wallet.address);
         for (Map<String, Object> b : recents) {
             long idx = JsonCodec.getLong(b, "index", 0L);
             String h = JsonCodec.getString(b, "hash", "");
-            String hShort = h.length() > 14 ? h.substring(0, 14) + "..." : h;
+            String hShort = h.length() > 12 ? h.substring(0, 12) + "..." : h;
             long ts = JsonCodec.getLong(b, "timestamp", 0L);
-            String timeStr = idx == 0L ? "Genesis" : fmt.format(new Date(ts));
+            String timeStr = idx == 0L ? "-" : fmt.format(new Date(ts));
+            String minerLbl = JsonCodec.getString(b, "minerLabel", "Otro nodo");
             blkRows.append("<tr><td class=\"mono\">#").append(idx)
+                    .append("</td><td>").append(esc(minerLbl))
                     .append("</td><td class=\"mono\">").append(esc(hShort))
-                    .append("</td><td>").append(JsonCodec.getLong(b, "txCount", 0L))
                     .append("</td><td class=\"sub\">").append(esc(timeStr)).append("</td></tr>");
         }
 
-        List<String> targets = engine.getBootstrapTargets();
+        int seedCount = engine.getBootstrapTargets().size();
         List<String> rejected = engine.getRejectedTargets();
-        String bootLine = targets.isEmpty() ? "Ninguno configurado" : esc(String.join(", ", targets));
-        String rejHtml = rejected.isEmpty() ? "" : "<div class=\"warn\">Rechazado: " + esc(String.join(" | ", rejected)) + "</div>";
+        String bootLine = seedCount == 0
+                ? "0 semillas cifradas (esperando token chain:// o semilla publica wss://)"
+                : seedCount + " semilla(s) cifrada(s) TLS (sin IPs expuestas)";
+        String rejHtml = rejected.isEmpty() ? "" : "<div class=\"warn\">Enlace sin cifrar bloqueado: esta app solo acepta conexiones cifradas wss:// / chain://.</div>";
 
         String modeText = "full".equals(mode.effectiveMode) ? "COMPLETO" : "LIGERO";
         return "<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.3</title>"
+                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.4</title>"
                 + "<style>:root{color-scheme:dark}*{box-sizing:border-box}"
                 + "body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;font-size:15px;line-height:1.4}"
                 + ".w{max-width:680px;margin:0 auto;padding:16px 14px 30px}"
@@ -329,7 +332,7 @@ public final class LocalGatewayServer {
                 + ".btn{display:inline-block;padding:6px 12px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;font-size:.84rem;font-weight:600}"
                 + ".muted{color:#64748b;font-size:.86rem}</style></head><body><div class=\"w\">"
                 + "<h1>Mi-Chain &middot; Nodo Android</h1>"
-                + "<p class=\"lead\">v1.0.3 &middot; VPN DNS .chain &middot; mis rutas + comandos de publicacion</p>"
+                + "<p class=\"lead\">v1.0.4 &middot; Red P2P cifrada (solo TLS / chain://) &middot; DNS .chain</p>"
                 + "<div class=\"g\">"
                 + "<div class=\"c\"><div class=\"k\">Modo</div><div class=\"v\">" + esc(modeText) + "</div><div class=\"sub\">" + esc(mode.reason) + "</div></div>"
                 + "<div class=\"c\"><div class=\"k\">Peers</div><div class=\"v\">" + esc(String.valueOf(st.get("peerCount"))) + "</div><div class=\"sub\">Red P2P</div></div>"
@@ -338,8 +341,8 @@ public final class LocalGatewayServer {
                 + "<div class=\"c\"><div class=\"k\">Cadencia</div><div class=\"v\">" + esc(intervalLabel) + "</div><div class=\"sub\">Proximo bloque: " + esc(countdown) + "</div></div>"
                 + "<div class=\"c\"><div class=\"k\">Mineria</div><div class=\"v\">" + esc(miningLabel) + "</div><div class=\"sub\">Nonce: " + JsonCodec.getLong(st, "miningNonce", 0L) + "</div></div>"
                 + "</div>"
-                + "<div class=\"sec\"><h2>Conexion P2P</h2>"
-                + "<div class=\"sub\">Bootstrap: <span class=\"mono\">" + bootLine + "</span></div>"
+                + "<div class=\"sec\"><h2>Red P2P cifrada</h2>"
+                + "<div class=\"sub\">Semillas: <span class=\"mono\">" + bootLine + "</span></div>"
                 + "<div class=\"sub\">Estado: <span class=\"mono\">" + esc(String.valueOf(st.get("lastEvent"))) + "</span></div>"
                 + rejHtml
                 + "<div class=\"tip\">Nota: si el navegador no abre http://web.chain, desactiva <strong>DNS privado</strong> en Ajustes &rarr; Red de Android.</div>"
@@ -347,8 +350,8 @@ public final class LocalGatewayServer {
                 + "<div class=\"sec\"><h2>Enlaces .chain verificados (" + pub.size() + ")</h2>"
                 + "<table><thead><tr><th>Dominio</th><th>Bloque</th><th>Visor</th></tr></thead><tbody>"
                 + domainRows + "</tbody></table></div>"
-                + "<div class=\"sec\"><h2>Secuencia de bloques recientes</h2>"
-                + "<table><thead><tr><th>#</th><th>Hash</th><th>Tx</th><th>Hora</th></tr></thead><tbody>"
+                + "<div class=\"sec\"><h2>Secuencia de bloques (quien mino cada uno)</h2>"
+                + "<table><thead><tr><th>#</th><th>Minador</th><th>Hash</th><th>Hora</th></tr></thead><tbody>"
                 + blkRows + "</tbody></table></div>"
                 + "<p class=\"muted\">Node ID: <span class=\"mono\">" + esc(engine.wallet.nodeId) + "</span> &middot; Solo lectura, CSP estricta sin JS.</p>"
                 + "</div></body></html>";

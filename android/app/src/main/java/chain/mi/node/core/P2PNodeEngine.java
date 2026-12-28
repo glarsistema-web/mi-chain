@@ -146,12 +146,12 @@ public final class P2PNodeEngine {
         }
         if (bootstrapEndpoints.isEmpty()) {
             if (!rejectedTargets.isEmpty()) {
-                lastEvent = "Bootstrap rechazado: " + rejectedTargets.get(0);
+                lastEvent = "Conexion no cifrada bloqueada (solo se permite enlace cifrado wss:// / chain://)";
             } else {
-                lastEvent = "Sin nodo bootstrap configurado (pega wss://, chain:// o ws:// con modo local)";
+                lastEvent = "Buscando nodos semilla cifrados (agrega token chain:// para emparejar)";
             }
         } else {
-            lastEvent = "Bootstrap listo: " + bootstrapEndpoints.get(0);
+            lastEvent = "Conectando por canal cifrado P2P (" + bootstrapEndpoints.size() + " semilla(s))";
         }
         notifyListener();
     }
@@ -1177,9 +1177,10 @@ public final class P2PNodeEngine {
         s.put("cacheBytes", (long) chain.getChunkCacheBytes());
         s.put("publicDomainCount", (long) pubList.size());
         s.put("publicDomains", pubList);
+        s.put("bootstrapCount", (long) bootstrapEndpoints.size());
         s.put("bootstrapTargets", new ArrayList<Object>(bootstrapEndpoints));
         s.put("rejectedTargets", new ArrayList<Object>(rejectedTargets));
-        s.put("recentBlocks", new ArrayList<Object>(chain.getRecentBlocksSummary(8)));
+        s.put("recentBlocks", new ArrayList<Object>(chain.getRecentBlocksSummary(10, wallet.address)));
         s.put("lastEvent", lastEvent);
         s.put("lastDialAttemptMs", lastDialAttemptMs);
         s.put("mode", modeStatus.toMap());
@@ -1228,17 +1229,17 @@ public final class P2PNodeEngine {
             java.net.URI u = java.net.URI.create(ep);
             String sch = u.getScheme() != null ? u.getScheme().toLowerCase() : "";
             if (!"wss".equals(sch) && !"ws".equals(sch)) {
-                return "Usa ws://, wss:// o chain://...";
+                return "Solo se permite canal cifrado (wss:// o token chain://)";
             }
             if ("ws".equals(sch) && !localMode) {
-                return "Activa 'Modo local' para usar ws:// sin TLS";
+                return "ws:// sin cifrar bloqueado por seguridad (solo wss:// / chain://)";
             }
             String host = u.getHost();
             if (host == null || host.isEmpty()) {
-                return "Falta host/IP en la URL";
+                return "Falta host en el enlace cifrado";
             }
             if (!localMode && isPrivateHost(host)) {
-                return "Activa 'Modo local' para IP privada/Tailscale (" + host + ")";
+                return "Direccion privada rechazada en red descentralizada";
             }
             return null;
         } catch (Exception ignored) {

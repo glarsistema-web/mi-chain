@@ -363,18 +363,51 @@ public final class ChainCore {
     }
 
     public synchronized List<Map<String, Object>> getRecentBlocksSummary(int limit) {
+        return getRecentBlocksSummary(limit, null);
+    }
+
+    public synchronized List<Map<String, Object>> getRecentBlocksSummary(int limit, String localWalletAddress) {
         int max = Math.max(1, limit);
         List<Map<String, Object>> out = new ArrayList<>();
         for (int i = headers.size() - 1; i >= 0 && out.size() < max; i--) {
             Map<String, Object> h = headers.get(i);
+            long idx = JsonCodec.getLong(h, "index", i);
+            String minerAddr = null;
+            if (i < fullChain.size()) {
+                List<Object> txs = JsonCodec.getList(fullChain.get(i), "transactions");
+                if (txs != null) {
+                    for (Object o : txs) {
+                        if (!(o instanceof Map)) continue;
+                        @SuppressWarnings("unchecked")
+                        Map<String, Object> tx = (Map<String, Object>) o;
+                        if ("REWARD".equals(JsonCodec.getString(tx, "type", ""))) {
+                            minerAddr = JsonCodec.getString(tx, "to", null);
+                            break;
+                        }
+                    }
+                }
+            }
+            String minerLabel;
+            if (idx == 0L) {
+                minerLabel = "Genesis";
+            } else if (minerAddr != null && localWalletAddress != null && minerAddr.equals(localWalletAddress)) {
+                minerLabel = "Tu movil";
+            } else if (minerAddr != null && minerAddr.length() >= 10) {
+                minerLabel = "Otro nodo (" + minerAddr.substring(0, 8) + "..)";
+            } else {
+                minerLabel = "Otro nodo (sincronizado)";
+            }
+
             Map<String, Object> row = JsonCodec.obj();
-            row.put("index", JsonCodec.getLong(h, "index", i));
+            row.put("index", idx);
             row.put("hash", JsonCodec.getString(h, "hash", ""));
             row.put("txCount", JsonCodec.getLong(h, "txCount", 0L));
             row.put("difficulty", JsonCodec.getLong(h, "difficulty", 0L));
             row.put("timestamp", JsonCodec.getLong(h, "timestamp", 0L));
             row.put("nonce", JsonCodec.getLong(h, "nonce", 0L));
             row.put("headerVersion", JsonCodec.getLong(h, "headerVersion", 1L));
+            row.put("miner", minerAddr != null ? minerAddr : "");
+            row.put("minerLabel", minerLabel);
             out.add(row);
         }
         return out;
