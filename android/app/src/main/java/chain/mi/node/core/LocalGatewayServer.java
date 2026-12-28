@@ -1,0 +1,358 @@
+package chain.mi.node.core;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Isolated loopback-only HTTP/1.1 gateway (127.0.0.1) serving:
+ * - Zero-JS Spanish portal at GET /
+ * - Sandboxed .chain pages at GET /ver/:name (and via Host: *.chain for VpnService TCP bridge)
+ * - JSON endpoints: /health, /status, /dns, /dns/:name, /mode (GET/POST, loopback Host only)
+ */
+public final class LocalGatewayServer {
+    private static final String CSP_VIEWER =
+            "default-src 'none'; script-src 'none'; connect-src 'none'; object-src 'none'; "
+                    + "frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; "
+                    + "img-src data:; style-src 'unsafe-inline'; sandbox";
+    private static final String CSP_PORTAL =
+            "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+    private final P2PNodeEngine engine;
+    private final int preferredPort;
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private volatile ServerSocket serverSocket;
+    private volatile int boundPort = 0;
+    private ExecutorService pool;
+
+    public LocalGatewayServer(P2PNodeEngine engine, int preferredPort) {
+        this.engine = engine;
+        this.preferredPort = preferredPort;
+    }
+
+    public int start() throws IOException {
+        if (!running.compareAndSet(false, true)) return boundPort;
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
+        ServerSocket ss;
+        try {
+            ss = new ServerSocket(preferredPort, 32, loopback);
+        } catch (IOException busy) {
+            ss = new ServerSocket(0, 32, loopback);
+        }
+        this.serverSocket = ss;
+        this.boundPort = ss.getLocalPort();
+        this.pool = Executors.newFixedThreadPool(8);
+        Thread acceptThread = new Thread(this::acceptLoop, "mi-chain-gateway");
+        acceptThread.setDaemon(true);
+        acceptThread.start();
+        return boundPort;
+    }
+
+    public int getPort() {
+        return boundPort;
+    }
+
+    public void stop() {
+        if (!running.compareAndSet(true, false)) return;
+        try {
+            ServerSocket ss = serverSocket;
+            if (ss != null) ss.close();
+        } catch (Exception ignored) {
+        }
+        if (pool != null) pool.shutdownNow();
+    }
+
+    private void acceptLoop() {
+        while (running.get()) {
+            try {
+                Socket s = serverSocket.accept();
+                pool.execute(() -> handleClient(s));
+            } catch (IOException e) {
+                if (!running.get()) break;
+            }
+        }
+    }
+
+    private void handleClient(Socket sock) {
+        try (Socket s = sock) {
+            s.setSoTimeout(10_000);
+            InputStream in = new BufferedInputStream(s.getInputStream());
+            OutputStream out = s.getOutputStream();
+
+            String headerBlock = readHeaders(in);
+            if (headerBlock == null) return;
+            String[] lines = headerBlock.split("\r\n");
+            if (lines.length == 0) return;
+            String[] req = lines[0].split(" ");
+            if (req.length < 2) {
+                sendText(out, 400, "Bad Request", "text/plain; charset=utf-8", "Solicitud invalida", CSP_PORTAL);
+                return;
+            }
+            String method = req[0].toUpperCase();
+            String rawTarget = req[1];
+            Map<String, String> headers = new LinkedHashMap<>();
+            int contentLength = 0;
+            for (int i = 1; i < lines.length; i++) {
+                int c = lines[i].indexOf(':');
+                if (c > 0) {
+                    String k = lines[i].substring(0, c).trim().toLowerCase();
+                    String v = lines[i].substring(c + 1).trim();
+                    headers.put(k, v);
+                    if ("content-length".equals(k)) {
+                        try {
+                            contentLength = Math.min(Integer.parseInt(v), 65536);
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
+            }
+            byte[] body = contentLength > 0 ? readExact(in, contentLength) : new byte[0];
+
+            String hostHeader = headers.getOrDefault("host", "").toLowerCase();
+            String hostNoPort = stripPort(hostHeader);
+            boolean isChainHost = hostNoPort.endsWith(".chain");
+            boolean isLoopbackHost = "127.0.0.1".equals(hostNoPort) || "localhost".equals(hostNoPort) || hostNoPort.isEmpty();
+
+            String path = rawTarget;
+            String query = "";
+            int qIdx = rawTarget.indexOf('?');
+            if (qIdx >= 0) {
+                path = rawTarget.substring(0, qIdx);
+                query = rawTarget.substring(qIdx + 1);
+            }
+
+            if (isChainHost) {
+                if (!"GET".equals(method) && !"HEAD".equals(method)) {
+                    sendText(out, 405, "Method Not Allowed", "text/plain; charset=utf-8", "Solo lectura", CSP_PORTAL);
+                    return;
+                }
+                serveChainDomain(out, hostNoPort, null, "HEAD".equals(method));
+                return;
+            }
+
+            if (!isLoopbackHost) {
+                sendText(out, 403, "Forbidden", "text/plain; charset=utf-8", "Host no permitido", CSP_PORTAL);
+                return;
+            }
+
+            if ("/health".equals(path) && ("GET".equals(method) || "HEAD".equals(method))) {
+                Map<String, Object> h = JsonCodec.obj();
+                h.put("ok", true);
+                h.put("height", (long) engine.chain.getHeaderHeight());
+                h.put("peers", (long) engine.getHandshakedPeerCount());
+                sendJson(out, 200, "OK", h);
+                return;
+            }
+            if ("/status".equals(path) && "GET".equals(method)) {
+                sendJson(out, 200, "OK", engine.getStatusSnapshot());
+                return;
+            }
+            if ("/mode".equals(path) && "GET".equals(method)) {
+                sendJson(out, 200, "OK", engine.getModeStatus().toMap());
+                return;
+            }
+            if ("/mode".equals(path) && "POST".equals(method)) {
+                Map<String, Object> b = JsonCodec.parseObject(new String(body, StandardCharsets.UTF_8));
+                Boolean chg = b.containsKey("charging") ? JsonCodec.getBoolean(b, "charging", false) : null;
+                String net = JsonCodec.getString(b, "networkType", null);
+                String prof = JsonCodec.getString(b, "profile", null);
+                String cfg = JsonCodec.getString(b, "mode", JsonCodec.getString(b, "configuredMode", null));
+                sendJson(out, 200, "OK", engine.updateHybridState(prof, cfg, chg, net).toMap());
+                return;
+            }
+            if ("/dns".equals(path) && "GET".equals(method)) {
+                List<Object> domains = new ArrayList<>();
+                for (Map<String, Object> rec : engine.chain.listPublicDomains()) {
+                    Map<String, Object> d = JsonCodec.obj();
+                    d.put("name", rec.get("name"));
+                    d.put("contentHash", rec.get("contentHash"));
+                    d.put("blockIndex", rec.get("blockIndex"));
+                    d.put("url", "/ver/" + rec.get("name"));
+                    domains.add(d);
+                }
+                Map<String, Object> outJson = JsonCodec.obj();
+                outJson.put("chainHeight", (long) engine.chain.getHeaderHeight());
+                outJson.put("domains", domains);
+                sendJson(out, 200, "OK", outJson);
+                return;
+            }
+            if (path.startsWith("/dns/") && "GET".equals(method)) {
+                String name = path.substring("/dns/".length()).trim().toLowerCase();
+                Map<String, Object> rec = engine.resolveNameRecord(name);
+                if (rec == null) {
+                    Map<String, Object> nf = JsonCodec.obj();
+                    nf.put("error", "NOT_FOUND");
+                    sendJson(out, 404, "Not Found", nf);
+                    return;
+                }
+                Map<String, Object> safe = JsonCodec.obj();
+                safe.put("name", rec.get("name"));
+                safe.put("contentHash", rec.get("contentHash"));
+                safe.put("blockIndex", rec.get("blockIndex"));
+                safe.put("isPublic", JsonCodec.getBoolean(rec, "isPublic", false));
+                sendJson(out, 200, "OK", safe);
+                return;
+            }
+            if (path.startsWith("/ver/") && ("GET".equals(method) || "HEAD".equals(method))) {
+                String name = URLDecoder.decode(path.substring("/ver/".length()), "UTF-8").trim().toLowerCase();
+                String key = parseQueryParam(query, "key");
+                serveChainDomain(out, name, key, "HEAD".equals(method));
+                return;
+            }
+            if ("/".equals(path) && ("GET".equals(method) || "HEAD".equals(method))) {
+                String html = buildPortalHtml();
+                sendBytes(out, 200, "OK", "text/html; charset=utf-8",
+                        html.getBytes(StandardCharsets.UTF_8), CSP_PORTAL, "HEAD".equals(method));
+                return;
+            }
+            sendText(out, 404, "Not Found", "text/plain; charset=utf-8", "No encontrado", CSP_PORTAL);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void serveChainDomain(OutputStream out, String name, String keyHex, boolean headOnly) throws IOException {
+        try {
+            P2PNodeEngine.ResolvedContent rc = engine.fetchDomainContent(name, keyHex);
+            if (rc == null) {
+                sendText(out, 404, "Not Found", "text/plain; charset=utf-8",
+                        "Dominio .chain no encontrado en la red: " + name, CSP_PORTAL);
+                return;
+            }
+            sendBytes(out, 200, "OK", rc.contentType, rc.data, CSP_VIEWER, headOnly);
+        } catch (SecurityException se) {
+            sendText(out, 403, "Forbidden", "text/plain; charset=utf-8",
+                    "Este dominio .chain es privado y requiere ?key= local.", CSP_PORTAL);
+        } catch (Exception e) {
+            sendText(out, 502, "Bad Gateway", "text/plain; charset=utf-8",
+                    "No se pudo descargar/verificar el contenido .chain (" + e.getMessage() + ")", CSP_PORTAL);
+        }
+    }
+
+    private String buildPortalHtml() {
+        Map<String, Object> st = engine.getStatusSnapshot();
+        HybridModePolicy.Status mode = engine.getModeStatus();
+        StringBuilder rows = new StringBuilder();
+        List<Map<String, Object>> pub = engine.chain.listPublicDomains();
+        if (pub.isEmpty()) {
+            rows.append("<tr><td colspan=\"3\" class=\"muted\">Aun no hay dominios .chain cacheados. Abre http://web.chain o /ver/web.chain.</td></tr>");
+        } else {
+            for (Map<String, Object> d : pub) {
+                String n = esc(String.valueOf(d.get("name")));
+                String blk = String.valueOf(d.get("blockIndex"));
+                rows.append("<tr><td><strong>").append(n).append("</strong></td><td>#").append(esc(blk))
+                        .append("</td><td><a class=\"btn\" href=\"/ver/").append(n).append("\">Abrir</a></td></tr>");
+            }
+        }
+        return "<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\">"
+                + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                + "<meta http-equiv=\"refresh\" content=\"10\"><title>Mi-Chain Android</title>"
+                + "<style>:root{color-scheme:dark}body{margin:0;font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0}"
+                + ".w{max-width:720px;margin:0 auto;padding:18px}.g{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:14px 0}"
+                + ".c{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px}"
+                + ".k{font-size:.75rem;color:#94a3b8;text-transform:uppercase}.v{font-size:1.1rem;font-weight:600;margin-top:4px}"
+                + "table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px;border-bottom:1px solid #334155}"
+                + ".btn{padding:5px 10px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;font-size:.85rem}"
+                + ".muted{color:#64748b}</style></head><body><div class=\"w\">"
+                + "<h1>Mi-Chain &middot; Nodo Android</h1>"
+                + "<div class=\"g\">"
+                + "<div class=\"c\"><div class=\"k\">Modo</div><div class=\"v\">" + esc(mode.effectiveMode.toUpperCase()) + "</div></div>"
+                + "<div class=\"c\"><div class=\"k\">Peers</div><div class=\"v\">" + esc(String.valueOf(st.get("peerCount"))) + "</div></div>"
+                + "<div class=\"c\"><div class=\"k\">Altura</div><div class=\"v\">Bloque #" + esc(String.valueOf(st.get("chainHeight"))) + "</div></div>"
+                + "<div class=\"c\"><div class=\"k\">Saldo</div><div class=\"v\">" + esc(String.valueOf(st.get("balance"))) + " tokens</div></div>"
+                + "</div><div class=\"c\"><table><thead><tr><th>Dominio</th><th>Bloque</th><th>Ver</th></tr></thead><tbody>"
+                + rows + "</tbody></table></div>"
+                + "<p class=\"muted\">Node ID: " + esc(engine.wallet.nodeId) + " | Solo lectura, CSP estricta sin JS.</p>"
+                + "</div></body></html>";
+    }
+
+    private static void sendJson(OutputStream out, int code, String msg, Map<String, Object> obj) throws IOException {
+        sendBytes(out, code, msg, "application/json; charset=utf-8",
+                JsonCodec.stringify(obj).getBytes(StandardCharsets.UTF_8), CSP_PORTAL, false);
+    }
+
+    private static void sendText(OutputStream out, int code, String msg, String ct, String text, String csp) throws IOException {
+        sendBytes(out, code, msg, ct, text.getBytes(StandardCharsets.UTF_8), csp, false);
+    }
+
+    private static void sendBytes(OutputStream out, int code, String msg, String ct, byte[] body, String csp, boolean headOnly) throws IOException {
+        String hdr = "HTTP/1.1 " + code + " " + msg + "\r\n"
+                + "Content-Type: " + ct + "\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + "Content-Security-Policy: " + csp + "\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
+                + "X-Frame-Options: DENY\r\n"
+                + "Referrer-Policy: no-referrer\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+        if (!headOnly && body.length > 0) {
+            out.write(body);
+        }
+        out.flush();
+    }
+
+    private static String readHeaders(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        int state = 0;
+        while (out.size() < 16384) {
+            int b = in.read();
+            if (b < 0) return null;
+            out.write(b);
+            if ((state == 0 || state == 2) && b == '\r') state++;
+            else if ((state == 1 || state == 3) && b == '\n') state++;
+            else state = (b == '\r') ? 1 : 0;
+            if (state == 4) return new String(out.toByteArray(), StandardCharsets.US_ASCII);
+        }
+        return null;
+    }
+
+    private static byte[] readExact(InputStream in, int len) throws IOException {
+        byte[] buf = new byte[len];
+        int off = 0;
+        while (off < len) {
+            int n = in.read(buf, off, len - off);
+            if (n < 0) break;
+            off += n;
+        }
+        return buf;
+    }
+
+    private static String stripPort(String host) {
+        if (host.startsWith("[")) {
+            int end = host.indexOf(']');
+            return end > 0 ? host.substring(0, end + 1) : host;
+        }
+        int col = host.indexOf(':');
+        return col > 0 ? host.substring(0, col) : host;
+    }
+
+    private static String parseQueryParam(String query, String key) {
+        if (query == null || query.isEmpty()) return null;
+        for (String pair : query.split("&")) {
+            int eq = pair.indexOf('=');
+            if (eq > 0 && pair.substring(0, eq).equalsIgnoreCase(key)) {
+                return pair.substring(eq + 1);
+            }
+        }
+        return null;
+    }
+
+    private static String esc(String s) {
+        return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\"", "&quot;").replace("'", "&#39;");
+    }
+}

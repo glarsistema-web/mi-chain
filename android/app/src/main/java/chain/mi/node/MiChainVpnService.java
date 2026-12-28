@@ -1,0 +1,479 @@
+package chain.mi.node;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.SharedPreferences;
+import android.content.pm.ServiceInfo;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.VpnService;
+import android.os.BatteryManager;
+import android.os.Build;
+import android.os.ParcelFileDescriptor;
+
+import chain.mi.node.core.ChainCore;
+import chain.mi.node.core.DnsCodec;
+import chain.mi.node.core.HybridModePolicy;
+import chain.mi.node.core.JoinToken;
+import chain.mi.node.core.LocalGatewayServer;
+import chain.mi.node.core.P2PNodeEngine;
+import chain.mi.node.core.TunPacketCodec;
+import chain.mi.node.core.Wallet;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
+import java.net.Socket;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Local VpnService (no root):
+ * - Intercepts ONLY DNS (10.255.255.2/32) and the virtual .chain gateway IP (10.255.255.10/32).
+ * - Normal internet traffic never passes through the VPN tunnel.
+ * - *.chain DNS queries resolve against the embedded hybrid P2P node (Merkle-verified) and return 10.255.255.10.
+ * - Non-.chain DNS queries forward via a protect()'d UDP socket to upstream DNS (1.1.1.1 / 8.8.8.8).
+ * - Tracks live battery charging + Wi-Fi/cellular transport to switch automatically between Light and Full/Miner mode.
+ */
+public final class MiChainVpnService extends VpnService {
+    public static final String ACTION_START = "chain.mi.node.ACTION_START";
+    public static final String ACTION_STOP = "chain.mi.node.ACTION_STOP";
+    public static final String PREFS_NAME = "mi_chain_prefs";
+    public static final String KEY_BOOTSTRAP = "bootstrap";
+    public static final String KEY_LOCAL_MODE = "local_mode";
+    public static final String KEY_HYBRID_MODE = "hybrid_mode";
+
+    public static final String TUN_CLIENT_IP = "10.255.255.1";
+    public static final String TUN_DNS_IP = "10.255.255.2";
+    public static final String VIRTUAL_GATEWAY_IP = "10.255.255.10";
+    private static final String UPSTREAM_DNS_PRIMARY = "1.1.1.1";
+    private static final String UPSTREAM_DNS_FALLBACK = "8.8.8.8";
+    private static final String CHANNEL_ID = "mi_chain_vpn";
+    private static final int NOTIF_ID = 4001;
+
+    public static volatile boolean isRunning = false;
+    public static volatile int activeGatewayPort = 4001;
+    public static volatile Map<String, Object> activeSnapshot = null;
+    public static volatile Wallet activeWallet = null;
+
+    private final AtomicBoolean stopping = new AtomicBoolean(false);
+    private final Object tunWriteLock = new Object();
+    private volatile ParcelFileDescriptor tunInterface;
+    private volatile FileOutputStream tunOut;
+    private volatile P2PNodeEngine engine;
+    private volatile LocalGatewayServer gateway;
+    private volatile TunTcpBridge tcpBridge;
+    private ExecutorService dnsPool;
+    private Thread tunReaderThread;
+    private BroadcastReceiver batteryReceiver;
+    private ConnectivityManager.NetworkCallback networkCallback;
+    private int dnsIpInt;
+    private long lastNotifUpdateMs = 0L;
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+            stopAll();
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (!isRunning) {
+            startAll();
+        }
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        stopAll();
+        super.onDestroy();
+    }
+
+    private void startAll() {
+        stopping.set(false);
+        isRunning = true;
+        dnsIpInt = TunPacketCodec.parseIpv4Int(TUN_DNS_IP);
+
+        createNotificationChannel();
+        startForegroundCompat(buildNotification("Iniciando nodo Mi-Chain..."));
+
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String bootstrap = prefs.getString(KEY_BOOTSTRAP, "");
+        boolean localMode = prefs.getBoolean(KEY_LOCAL_MODE, false);
+        String hybridMode = prefs.getString(KEY_HYBRID_MODE, HybridModePolicy.MODE_AUTO);
+
+        Wallet wallet = Wallet.loadOrCreate(new File(getFilesDir(), "wallet.json"));
+        activeWallet = wallet;
+
+        JoinToken joined;
+        try {
+            joined = JoinToken.parse(bootstrap);
+        } catch (Exception ignored) {
+            joined = JoinToken.parse("");
+        }
+
+        ChainCore chain = new ChainCore(
+                joined.networkId != null ? joined.networkId : ChainCore.DEFAULT_NETWORK_ID,
+                ChainCore.DEFAULT_DIFFICULTY,
+                ChainCore.DEFAULT_BLOCK_INTERVAL_MS
+        );
+
+        engine = new P2PNodeEngine(wallet, chain, this::protectSocket, localMode);
+        engine.setBootstrapTargets(joined.peers);
+        engine.setStatusListener(this::refreshStatus);
+        engine.updateHybridState(HybridModePolicy.PROFILE_MOBILE, hybridMode, detectCharging(), detectNetworkType());
+
+        gateway = new LocalGatewayServer(engine, 4001);
+        try {
+            activeGatewayPort = gateway.start();
+        } catch (IOException e) {
+            activeGatewayPort = 0;
+        }
+
+        registerEnvironmentMonitors();
+        setupVpnTunnel();
+        engine.start();
+        refreshStatus();
+    }
+
+    private void setupVpnTunnel() {
+        try {
+            Builder builder = new Builder()
+                    .setSession("Mi-Chain .chain")
+                    .setMtu(1500)
+                    .addAddress(TUN_CLIENT_IP, 24)
+                    .addDnsServer(TUN_DNS_IP)
+                    .addRoute(TUN_DNS_IP, 32)
+                    .addRoute(VIRTUAL_GATEWAY_IP, 32);
+
+            try {
+                builder.addDisallowedApplication(getPackageName());
+            } catch (Exception ignored) {
+            }
+
+            tunInterface = builder.establish();
+            if (tunInterface == null) {
+                stopAll();
+                return;
+            }
+            tunOut = new FileOutputStream(tunInterface.getFileDescriptor());
+            dnsPool = Executors.newFixedThreadPool(12);
+            tcpBridge = new TunTcpBridge(VIRTUAL_GATEWAY_IP, activeGatewayPort, this::writeTunPacket);
+
+            tunReaderThread = new Thread(this::tunReadLoop, "mi-chain-tun-reader");
+            tunReaderThread.setDaemon(true);
+            tunReaderThread.start();
+        } catch (Exception e) {
+            stopAll();
+        }
+    }
+
+    private void tunReadLoop() {
+        FileInputStream in = new FileInputStream(tunInterface.getFileDescriptor());
+        byte[] buf = new byte[4096];
+        try {
+            while (!stopping.get() && tunInterface != null) {
+                int len = in.read(buf);
+                if (len <= 0) {
+                    if (len < 0) break;
+                    continue;
+                }
+                TunPacketCodec.Ipv4Packet ip = TunPacketCodec.parseIpv4(buf, len);
+                if (ip == null) continue;
+
+                if (ip.protocol == TunPacketCodec.PROTO_UDP && ip.dstIp == dnsIpInt) {
+                    TunPacketCodec.UdpDatagram udp = TunPacketCodec.parseUdp(ip);
+                    if (udp != null && udp.dstPort == 53) {
+                        dnsPool.execute(() -> handleDnsPacket(ip, udp));
+                    }
+                } else if (ip.protocol == TunPacketCodec.PROTO_TCP && tcpBridge != null
+                        && tcpBridge.handlesDestination(ip.dstIp)) {
+                    TunPacketCodec.TcpSegment tcp = TunPacketCodec.parseTcp(ip);
+                    if (tcp != null) {
+                        tcpBridge.handlePacket(ip, tcp);
+                    }
+                }
+            }
+        } catch (IOException ignored) {
+        }
+    }
+
+    private void handleDnsPacket(TunPacketCodec.Ipv4Packet ip, TunPacketCodec.UdpDatagram udp) {
+        byte[] resp;
+        DnsCodec.Query q = DnsCodec.parseQuery(udp.payload);
+        if (q == null) {
+            if (udp.payload.length >= 12) {
+                int id = ((udp.payload[0] & 0xFF) << 8) | (udp.payload[1] & 0xFF);
+                int fl = ((udp.payload[2] & 0xFF) << 8) | (udp.payload[3] & 0xFF);
+                resp = DnsCodec.buildErrorResponse(id, fl, null, DnsCodec.RCODE_FORMERR);
+            } else {
+                return;
+            }
+        } else if (isChainDomain(q.qname)) {
+            resp = resolveChainDns(q);
+        } else {
+            resp = forwardUpstreamDns(udp.payload, q);
+        }
+        if (resp != null) {
+            byte[] replyPkt = TunPacketCodec.buildUdpIpv4Packet(
+                    ip.dstIp, ip.srcIp, udp.dstPort, udp.srcPort, resp);
+            writeTunPacket(replyPkt);
+        }
+    }
+
+    private byte[] resolveChainDns(DnsCodec.Query q) {
+        String name = q.qname.endsWith(".") ? q.qname.substring(0, q.qname.length() - 1) : q.qname;
+        if ("chain".equals(name)) {
+            return DnsCodec.buildErrorResponse(q.id, q.flags, q.questionBytes, DnsCodec.RCODE_NXDOMAIN);
+        }
+        P2PNodeEngine eng = this.engine;
+        Map<String, Object> rec = eng != null ? eng.resolveNameRecord(name) : null;
+        if (rec == null) {
+            return DnsCodec.buildErrorResponse(q.id, q.flags, q.questionBytes, DnsCodec.RCODE_NXDOMAIN);
+        }
+        if (q.qtype == DnsCodec.TYPE_A || q.qtype == DnsCodec.TYPE_ANY) {
+            return DnsCodec.buildAResponse(q, VIRTUAL_GATEWAY_IP, 15);
+        }
+        if (q.qtype == DnsCodec.TYPE_TXT) {
+            String txt = "contentHash=" + rec.get("contentHash")
+                    + " block=" + rec.get("blockIndex")
+                    + " public=" + Boolean.TRUE.equals(rec.get("isPublic"));
+            return DnsCodec.buildTxtResponse(q, txt, 15);
+        }
+        if (q.qtype == DnsCodec.TYPE_AAAA) {
+            return DnsCodec.buildNoDataResponse(q);
+        }
+        return DnsCodec.buildNoDataResponse(q);
+    }
+
+    private byte[] forwardUpstreamDns(byte[] queryPayload, DnsCodec.Query q) {
+        String[] servers = new String[]{UPSTREAM_DNS_PRIMARY, UPSTREAM_DNS_FALLBACK};
+        for (String srv : servers) {
+            try (DatagramSocket sock = new DatagramSocket()) {
+                protect(sock);
+                sock.setSoTimeout(3_000);
+                InetAddress addr = InetAddress.getByName(srv);
+                sock.send(new DatagramPacket(queryPayload, queryPayload.length, addr, 53));
+                byte[] rx = new byte[1500];
+                DatagramPacket pkt = new DatagramPacket(rx, rx.length);
+                sock.receive(pkt);
+                byte[] out = new byte[pkt.getLength()];
+                System.arraycopy(rx, 0, out, 0, pkt.getLength());
+                return out;
+            } catch (IOException ignored) {
+            }
+        }
+        return DnsCodec.buildErrorResponse(q.id, q.flags, q.questionBytes, DnsCodec.RCODE_SERVFAIL);
+    }
+
+    private void writeTunPacket(byte[] packet) {
+        FileOutputStream out = tunOut;
+        if (out == null || stopping.get()) return;
+        synchronized (tunWriteLock) {
+            try {
+                out.write(packet);
+                out.flush();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private boolean protectSocket(Socket s) {
+        try {
+            return protect(s);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private void registerEnvironmentMonitors() {
+        batteryReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                P2PNodeEngine eng = engine;
+                if (eng != null) {
+                    eng.updateHybridState(null, null, parseCharging(intent), null);
+                }
+            }
+        };
+        registerReceiver(batteryReceiver, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        if (cm != null) {
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    updateNet(cm);
+                }
+
+                @Override
+                public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+                    updateNet(cm);
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    updateNet(cm);
+                }
+            };
+            try {
+                cm.registerDefaultNetworkCallback(networkCallback);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void updateNet(ConnectivityManager cm) {
+        P2PNodeEngine eng = engine;
+        if (eng != null) {
+            eng.updateHybridState(null, null, null, detectNetworkType(cm));
+        }
+    }
+
+    private boolean detectCharging() {
+        Intent sticky = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        return parseCharging(sticky);
+    }
+
+    private static boolean parseCharging(Intent intent) {
+        if (intent == null) return false;
+        int status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1);
+        int plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0);
+        return plugged != 0
+                || status == BatteryManager.BATTERY_STATUS_CHARGING
+                || status == BatteryManager.BATTERY_STATUS_FULL;
+    }
+
+    private String detectNetworkType() {
+        ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        return detectNetworkType(cm);
+    }
+
+    private static String detectNetworkType(ConnectivityManager cm) {
+        if (cm == null) return "unknown";
+        Network active = cm.getActiveNetwork();
+        if (active == null) return "offline";
+        NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+        if (caps == null) return "offline";
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return "wifi";
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return "ethernet";
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return "cellular";
+        return "unknown";
+    }
+
+    private void refreshStatus() {
+        P2PNodeEngine eng = engine;
+        if (eng == null) return;
+        Map<String, Object> snap = eng.getStatusSnapshot();
+        activeSnapshot = snap;
+        long now = System.currentTimeMillis();
+        if (now - lastNotifUpdateMs >= 2_000L) {
+            lastNotifUpdateMs = now;
+            String modeLabel = eng.getModeStatus().miningAllowed ? "Completo + Minero" : "Ligero (.chain DNS)";
+            String text = modeLabel + " | Bloque #" + snap.get("chainHeight")
+                    + " | Peers: " + snap.get("peerCount")
+                    + " | Saldo: " + snap.get("balance");
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(NOTIF_ID, buildNotification(text));
+        }
+    }
+
+    private void stopAll() {
+        if (!stopping.compareAndSet(false, true)) return;
+        isRunning = false;
+        activeSnapshot = null;
+
+        try {
+            if (batteryReceiver != null) unregisterReceiver(batteryReceiver);
+        } catch (Exception ignored) {
+        }
+        batteryReceiver = null;
+
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            if (cm != null && networkCallback != null) cm.unregisterNetworkCallback(networkCallback);
+        } catch (Exception ignored) {
+        }
+        networkCallback = null;
+
+        if (tcpBridge != null) {
+            tcpBridge.closeAll();
+            tcpBridge = null;
+        }
+        if (dnsPool != null) {
+            dnsPool.shutdownNow();
+            dnsPool = null;
+        }
+        if (engine != null) {
+            engine.stop();
+            engine = null;
+        }
+        if (gateway != null) {
+            gateway.stop();
+            gateway = null;
+        }
+        try {
+            if (tunInterface != null) tunInterface.close();
+        } catch (IOException ignored) {
+        }
+        tunInterface = null;
+        tunOut = null;
+        stopForeground(STOP_FOREGROUND_REMOVE);
+    }
+
+    private static boolean isChainDomain(String qname) {
+        if (qname == null) return false;
+        String n = qname.endsWith(".") ? qname.substring(0, qname.length() - 1) : qname;
+        return "chain".equals(n) || n.endsWith(".chain");
+    }
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel ch = new NotificationChannel(
+                    CHANNEL_ID, "Mi-Chain VPN & Nodo", NotificationManager.IMPORTANCE_LOW);
+            ch.setDescription("Mantiene activo el resolver DNS .chain y el nodo hibrido P2P");
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) nm.createNotificationChannel(ch);
+        }
+    }
+
+    private void startForegroundCompat(Notification notification) {
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTIF_ID, notification);
+        }
+    }
+
+    private Notification buildNotification(String text) {
+        Intent openIntent = new Intent(this, MainActivity.class);
+        PendingIntent openPi = PendingIntent.getActivity(
+                this, 0, openIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        Intent stopIntent = new Intent(this, MiChainVpnService.class).setAction(ACTION_STOP);
+        PendingIntent stopPi = PendingIntent.getService(
+                this, 1, stopIntent, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+
+        return new Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle("Mi-Chain Nodo Activo")
+                .setContentText(text)
+                .setSmallIcon(android.R.drawable.ic_lock_lock)
+                .setContentIntent(openPi)
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(
+                        null, "Detener", stopPi).build())
+                .build();
+    }
+}

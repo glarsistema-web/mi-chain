@@ -1,0 +1,638 @@
+package chain.mi.node.core;
+
+import java.math.BigInteger;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
+
+/**
+ * Core blockchain model, header v2 PoW hashing, Merkle proof verification,
+ * mining (2 tokens / 20 min default), and bounded LRU/TTL manifest+chunk cache.
+ * Matches blockchain.js and storage.js wire schemas identically.
+ */
+public final class ChainCore {
+    public static final String PROTOCOL_VERSION = "p2p-chain/1";
+    public static final String DEFAULT_NETWORK_ID = "local-ipv4-testnet";
+    public static final long DEFAULT_GENESIS_TIMESTAMP = 1700000000000L;
+    public static final int DEFAULT_DIFFICULTY = 3;
+    public static final long DEFAULT_BLOCK_INTERVAL_MS = 20L * 60L * 1000L;
+    public static final double DEFAULT_MINING_REWARD = 2.0;
+    public static final double DEFAULT_GAS_PRICE = 0.00001;
+    public static final long MAX_BACKWARDS_DRIFT_MS = 60_000L;
+    public static final String ZERO_HASH = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    private static final Pattern VIRTUAL_NAME_RE = Pattern.compile("^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$");
+    private static final Pattern IPV4_RE = Pattern.compile("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$");
+    private static final int MAX_CACHE_BYTES = 16 * 1024 * 1024;
+    private static final long CACHE_TTL_MS = 10L * 60L * 1000L;
+
+    public final int difficulty;
+    public final long minBlockIntervalMs;
+    public final String networkId;
+    public final Map<String, Object> genesisBlock;
+    public final String genesisHash;
+
+    private final List<Map<String, Object>> headers = new ArrayList<>();
+    private final List<Map<String, Object>> fullChain = new ArrayList<>();
+    private final Map<String, Map<String, Object>> mempool = new LinkedHashMap<>();
+    private final Map<String, Map<String, Object>> names = new LinkedHashMap<>();
+    private final Map<String, Double> balances = new HashMap<>();
+    private final Map<String, Map<String, Object>> manifests = new LinkedHashMap<>();
+    private final LinkedHashMap<String, CacheEntry> chunkCache = new LinkedHashMap<>(64, 0.75f, true);
+    private int chunkCacheBytes = 0;
+
+    private static final class CacheEntry {
+        final byte[] data;
+        final long storedAt;
+
+        CacheEntry(byte[] data, long storedAt) {
+            this.data = data;
+            this.storedAt = storedAt;
+        }
+    }
+
+    public ChainCore(String networkId, int difficulty, long minBlockIntervalMs) {
+        this.networkId = (networkId == null || networkId.trim().isEmpty()) ? DEFAULT_NETWORK_ID : networkId.trim();
+        this.difficulty = Math.max(0, difficulty);
+        this.minBlockIntervalMs = Math.max(0L, minBlockIntervalMs);
+        this.genesisBlock = buildGenesisBlock();
+        this.genesisHash = JsonCodec.getString(genesisBlock, "hash", ZERO_HASH);
+        this.fullChain.add(genesisBlock);
+        this.headers.add(extractHeader(genesisBlock));
+    }
+
+    public static Map<String, Object> buildGenesisBlock() {
+        List<Object> txs = Collections.emptyList();
+        String merkleRoot = computeMerkleRoot(txs);
+        Map<String, Object> block = JsonCodec.obj();
+        block.put("index", 0L);
+        block.put("timestamp", DEFAULT_GENESIS_TIMESTAMP);
+        block.put("transactions", txs);
+        block.put("previousHash", ZERO_HASH);
+        block.put("nonce", 0L);
+        block.put("difficulty", 0L);
+        block.put("merkleRoot", merkleRoot);
+        block.put("hash", calculateBlockHashV1(block));
+        return block;
+    }
+
+    public static boolean isValidVirtualName(String name) {
+        if (name == null) return false;
+        String norm = name.trim().toLowerCase();
+        if (norm.isEmpty() || norm.length() > 63) return false;
+        if (norm.contains("..") || norm.contains(":")) return false;
+        if (!VIRTUAL_NAME_RE.matcher(norm).matches()) return false;
+        if (IPV4_RE.matcher(norm).matches()) {
+            String[] parts = norm.split("\\.");
+            boolean allOctet = true;
+            for (String p : parts) {
+                int v = Integer.parseInt(p);
+                if (v < 0 || v > 255) {
+                    allOctet = false;
+                    break;
+                }
+            }
+            if (allOctet) return false;
+        }
+        for (String label : norm.split("\\.")) {
+            if (label.isEmpty() || label.startsWith("-") || label.endsWith("-")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static String computeMerkleRoot(List<Object> txs) {
+        if (txs == null || txs.isEmpty()) {
+            return CryptoUtil.hashData("");
+        }
+        List<String> level = new ArrayList<>(txs.size());
+        for (Object item : txs) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> tx = (Map<String, Object>) item;
+            String id = JsonCodec.getString(tx, "id", null);
+            if (id == null || id.isEmpty()) {
+                id = calculateTxId(tx);
+            }
+            level.add(id);
+        }
+        while (level.size() > 1) {
+            List<String> next = new ArrayList<>((level.size() + 1) / 2);
+            for (int i = 0; i < level.size(); i += 2) {
+                String left = level.get(i);
+                String right = (i + 1 < level.size()) ? level.get(i + 1) : left;
+                next.add(CryptoUtil.hashData(left + right));
+            }
+            level = next;
+        }
+        return level.get(0);
+    }
+
+    public static boolean verifyMerkleProof(String txId, String merkleRoot, List<Object> proof, int txIndex) {
+        if (!CryptoUtil.isHash64(txId) || !CryptoUtil.isHash64(merkleRoot) || proof == null || txIndex < 0) {
+            return false;
+        }
+        String current = txId;
+        int idx = txIndex;
+        for (Object stepObj : proof) {
+            if (!(stepObj instanceof Map)) return false;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> step = (Map<String, Object>) stepObj;
+            String side = JsonCodec.getString(step, "side", null);
+            String hash = JsonCodec.getString(step, "hash", null);
+            if (!CryptoUtil.isHash64(hash)) return false;
+            String expectedSide = (idx % 2 == 0) ? "right" : "left";
+            if (!expectedSide.equals(side)) return false;
+            current = "left".equals(side)
+                    ? CryptoUtil.hashData(hash + current)
+                    : CryptoUtil.hashData(current + hash);
+            idx /= 2;
+        }
+        return idx == 0 && current.equals(merkleRoot);
+    }
+
+    public static Map<String, Object> txSigningPayload(Map<String, Object> tx) {
+        String type = JsonCodec.getString(tx, "type", "");
+        boolean isReward = "REWARD".equals(type);
+        String name = JsonCodec.getString(tx, "name", null);
+        if (name != null) {
+            name = name.trim().toLowerCase();
+            if (name.isEmpty()) name = null;
+        }
+        String contentHash = JsonCodec.getString(tx, "contentHash", null);
+        if (contentHash != null) {
+            contentHash = contentHash.trim().toLowerCase();
+            if (contentHash.isEmpty()) contentHash = null;
+        }
+        Map<String, Object> base = JsonCodec.obj();
+        base.put("type", type);
+        base.put("from", isReward ? "NETWORK" : tx.get("from"));
+        base.put("to", tx.get("to"));
+        base.put("amount", tx.containsKey("amount") && tx.get("amount") != null ? tx.get("amount") : 0L);
+        base.put("name", name);
+        base.put("contentHash", contentHash);
+        base.put("data", tx.containsKey("data") ? tx.get("data") : null);
+        base.put("nonce", tx.containsKey("nonce") && tx.get("nonce") != null ? tx.get("nonce") : 0L);
+        base.put("timestamp", tx.containsKey("timestamp") && tx.get("timestamp") != null ? tx.get("timestamp") : 0L);
+        base.put("publicKey", isReward ? null : tx.get("publicKey"));
+        base.put("byteSize", tx.containsKey("byteSize") && tx.get("byteSize") != null ? tx.get("byteSize") : 0L);
+        base.put("gas", tx.containsKey("gas") && tx.get("gas") != null ? tx.get("gas") : 0L);
+        base.put("gasPrice", tx.containsKey("gasPrice") && tx.get("gasPrice") != null ? tx.get("gasPrice") : DEFAULT_GAS_PRICE);
+        base.put("fee", tx.containsKey("fee") && tx.get("fee") != null ? tx.get("fee") : 0L);
+        return base;
+    }
+
+    public static String calculateTxId(Map<String, Object> tx) {
+        return CryptoUtil.hashData(txSigningPayload(tx));
+    }
+
+    public static String calculateHeaderHashV2(Map<String, Object> header) {
+        Map<String, Object> body = JsonCodec.obj();
+        body.put("headerVersion", 2L);
+        body.put("index", JsonCodec.getLong(header, "index", 0L));
+        body.put("timestamp", JsonCodec.getLong(header, "timestamp", 0L));
+        body.put("previousHash", JsonCodec.getString(header, "previousHash", ZERO_HASH));
+        body.put("merkleRoot", JsonCodec.getString(header, "merkleRoot", ZERO_HASH));
+        body.put("nonce", JsonCodec.getLong(header, "nonce", 0L));
+        body.put("difficulty", JsonCodec.getLong(header, "difficulty", 0L));
+        return CryptoUtil.hashData(body);
+    }
+
+    public static String calculateBlockHashV1(Map<String, Object> block) {
+        Map<String, Object> body = JsonCodec.obj();
+        body.put("index", JsonCodec.getLong(block, "index", 0L));
+        body.put("timestamp", JsonCodec.getLong(block, "timestamp", 0L));
+        body.put("previousHash", JsonCodec.getString(block, "previousHash", ZERO_HASH));
+        body.put("merkleRoot", JsonCodec.getString(block, "merkleRoot", ZERO_HASH));
+        body.put("nonce", JsonCodec.getLong(block, "nonce", 0L));
+        body.put("difficulty", JsonCodec.getLong(block, "difficulty", 0L));
+        List<Object> txs = JsonCodec.getList(block, "transactions");
+        body.put("transactions", txs != null ? txs : Collections.emptyList());
+        return CryptoUtil.hashData(body);
+    }
+
+    public static String calculateBlockHash(Map<String, Object> block) {
+        long index = JsonCodec.getLong(block, "index", 0L);
+        long ver = JsonCodec.getLong(block, "headerVersion", index == 0 ? 1L : 1L);
+        if (index > 0 && ver == 2L) {
+            return calculateHeaderHashV2(block);
+        }
+        return calculateBlockHashV1(block);
+    }
+
+    public static Map<String, Object> extractHeader(Map<String, Object> block) {
+        long index = JsonCodec.getLong(block, "index", 0L);
+        long ver = index == 0 ? 1L : (JsonCodec.getLong(block, "headerVersion", 1L) == 2L ? 2L : 1L);
+        List<Object> txs = JsonCodec.getList(block, "transactions");
+        long txCount = txs != null ? txs.size() : JsonCodec.getLong(block, "txCount", 0L);
+        Map<String, Object> hdr = JsonCodec.obj();
+        hdr.put("headerVersion", ver);
+        hdr.put("index", index);
+        hdr.put("timestamp", JsonCodec.getLong(block, "timestamp", 0L));
+        hdr.put("previousHash", JsonCodec.getString(block, "previousHash", ZERO_HASH));
+        hdr.put("merkleRoot", JsonCodec.getString(block, "merkleRoot", ZERO_HASH));
+        hdr.put("nonce", JsonCodec.getLong(block, "nonce", 0L));
+        hdr.put("difficulty", JsonCodec.getLong(block, "difficulty", 0L));
+        hdr.put("hash", JsonCodec.getString(block, "hash", ""));
+        hdr.put("txCount", txCount);
+        if (index > 0 && ver != 2L && txs != null) {
+            hdr.put("transactions", txs);
+        }
+        return hdr;
+    }
+
+    public static String targetPrefix(int diff) {
+        if (diff <= 0) return "";
+        StringBuilder sb = new StringBuilder(diff);
+        for (int i = 0; i < diff; i++) sb.append('0');
+        return sb.toString();
+    }
+
+    public static BigInteger cumulativeWork(List<Map<String, Object>> chainOrHeaders) {
+        BigInteger total = BigInteger.ZERO;
+        for (Map<String, Object> b : chainOrHeaders) {
+            int diff = (int) Math.max(0L, JsonCodec.getLong(b, "difficulty", 0L));
+            total = total.add(BigInteger.ONE.shiftLeft(diff * 4));
+        }
+        return total;
+    }
+
+    public synchronized int getHeaderHeight() {
+        return headers.size() - 1;
+    }
+
+    public synchronized int getChainHeight() {
+        return fullChain.size() - 1;
+    }
+
+    public synchronized Map<String, Object> getHeader(int index) {
+        if (index < 0 || index >= headers.size()) return null;
+        return headers.get(index);
+    }
+
+    public synchronized Map<String, Object> getLatestHeader() {
+        return headers.get(headers.size() - 1);
+    }
+
+    public synchronized double getBalance(String address) {
+        return balances.getOrDefault(address, 0.0);
+    }
+
+    public synchronized long getMsUntilNextBlock(long nowMs) {
+        if (minBlockIntervalMs <= 0L) return 0L;
+        if (getHeaderHeight() < 1) return 0L; // Block #1 allowed immediately after genesis.
+        long lastTs = JsonCodec.getLong(getLatestHeader(), "timestamp", 0L);
+        long due = lastTs + minBlockIntervalMs;
+        return Math.max(0L, due - nowMs);
+    }
+
+    public synchronized boolean validateNextHeader(Map<String, Object> hdr, Map<String, Object> prev) {
+        long index = JsonCodec.getLong(hdr, "index", -1L);
+        long prevIndex = JsonCodec.getLong(prev, "index", -1L);
+        if (index != prevIndex + 1) return false;
+        String prevHash = JsonCodec.getString(hdr, "previousHash", "");
+        if (!prevHash.equals(JsonCodec.getString(prev, "hash", ""))) return false;
+        long diff = JsonCodec.getLong(hdr, "difficulty", -1L);
+        if (diff != difficulty) return false;
+        long ts = JsonCodec.getLong(hdr, "timestamp", 0L);
+        long prevTs = JsonCodec.getLong(prev, "timestamp", 0L);
+        if (ts + MAX_BACKWARDS_DRIFT_MS < prevTs) return false;
+        String merkleRoot = JsonCodec.getString(hdr, "merkleRoot", "");
+        if (!CryptoUtil.isHash64(merkleRoot)) return false;
+        String claimed = JsonCodec.getString(hdr, "hash", "");
+        String expected = calculateBlockHash(hdr);
+        if (!claimed.equals(expected)) return false;
+        return claimed.startsWith(targetPrefix((int) diff));
+    }
+
+    public synchronized boolean addHeader(Map<String, Object> raw) {
+        Map<String, Object> hdr = extractHeader(raw);
+        long index = JsonCodec.getLong(hdr, "index", -1L);
+        if (index == 0) {
+            return genesisHash.equals(JsonCodec.getString(hdr, "hash", ""));
+        }
+        if (index != headers.size()) return false;
+        Map<String, Object> prev = headers.get(headers.size() - 1);
+        if (!validateNextHeader(hdr, prev)) return false;
+        headers.add(hdr);
+        return true;
+    }
+
+    public synchronized boolean replaceHeaders(List<Map<String, Object>> candidate) {
+        if (candidate == null || candidate.isEmpty()) return false;
+        Map<String, Object> first = extractHeader(candidate.get(0));
+        if (!genesisHash.equals(JsonCodec.getString(first, "hash", ""))) return false;
+        List<Map<String, Object>> validated = new ArrayList<>(candidate.size());
+        validated.add(first);
+        for (int i = 1; i < candidate.size(); i++) {
+            Map<String, Object> hdr = extractHeader(candidate.get(i));
+            if (!validateNextHeader(hdr, validated.get(i - 1))) return false;
+            validated.add(hdr);
+        }
+        if (cumulativeWork(validated).compareTo(cumulativeWork(headers)) <= 0) {
+            return false;
+        }
+        headers.clear();
+        headers.addAll(validated);
+        return true;
+    }
+
+    public synchronized boolean addBlock(Map<String, Object> block) {
+        long index = JsonCodec.getLong(block, "index", -1L);
+        if (index != fullChain.size()) return false;
+        Map<String, Object> prev = fullChain.get(fullChain.size() - 1);
+        Map<String, Object> hdr = extractHeader(block);
+        if (!validateNextHeader(hdr, prev)) return false;
+        List<Object> txs = JsonCodec.getList(block, "transactions");
+        if (txs == null) return false;
+        String merkle = computeMerkleRoot(txs);
+        if (!merkle.equals(JsonCodec.getString(block, "merkleRoot", ""))) return false;
+        fullChain.add(block);
+        if (headers.size() == index) {
+            headers.add(hdr);
+        } else if (headers.size() > index) {
+            headers.set((int) index, hdr);
+        }
+        applyBlockState(block);
+        for (Object txObj : txs) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> tx = (Map<String, Object>) txObj;
+            String id = JsonCodec.getString(tx, "id", null);
+            if (id != null) mempool.remove(id);
+        }
+        return true;
+    }
+
+    public synchronized boolean replaceChain(List<Map<String, Object>> candidate) {
+        if (candidate == null || candidate.isEmpty()) return false;
+        if (!genesisHash.equals(JsonCodec.getString(candidate.get(0), "hash", ""))) return false;
+        for (int i = 1; i < candidate.size(); i++) {
+            Map<String, Object> b = candidate.get(i);
+            if (!validateNextHeader(extractHeader(b), extractHeader(candidate.get(i - 1)))) return false;
+            List<Object> txs = JsonCodec.getList(b, "transactions");
+            if (txs == null || !computeMerkleRoot(txs).equals(JsonCodec.getString(b, "merkleRoot", ""))) {
+                return false;
+            }
+        }
+        if (cumulativeWork(candidate).compareTo(cumulativeWork(fullChain)) <= 0) {
+            return false;
+        }
+        fullChain.clear();
+        fullChain.addAll(candidate);
+        headers.clear();
+        balances.clear();
+        names.clear();
+        for (Map<String, Object> b : fullChain) {
+            headers.add(extractHeader(b));
+            applyBlockState(b);
+        }
+        return true;
+    }
+
+    private void applyBlockState(Map<String, Object> block) {
+        long blockIndex = JsonCodec.getLong(block, "index", 0L);
+        List<Object> txs = JsonCodec.getList(block, "transactions");
+        if (txs == null) return;
+        for (Object txObj : txs) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> tx = (Map<String, Object>) txObj;
+            String type = JsonCodec.getString(tx, "type", "");
+            String to = JsonCodec.getString(tx, "to", null);
+            String from = JsonCodec.getString(tx, "from", null);
+            double amount = JsonCodec.getDouble(tx, "amount", 0.0);
+            double fee = JsonCodec.getDouble(tx, "fee", 0.0);
+            if ("REWARD".equals(type) && to != null) {
+                balances.put(to, roundCoins(balances.getOrDefault(to, 0.0) + amount));
+            } else if ("TRANSFER".equals(type) && from != null && to != null) {
+                balances.put(from, roundCoins(balances.getOrDefault(from, 0.0) - amount - fee));
+                balances.put(to, roundCoins(balances.getOrDefault(to, 0.0) + amount));
+            } else if (("REGISTER_NAME".equals(type) || "UPDATE_NAME".equals(type)) && from != null) {
+                balances.put(from, roundCoins(balances.getOrDefault(from, 0.0) - fee));
+                String name = JsonCodec.getString(tx, "name", null);
+                String contentHash = JsonCodec.getString(tx, "contentHash", null);
+                if (name != null && contentHash != null && isValidVirtualName(name) && CryptoUtil.isHash64(contentHash)) {
+                    Map<String, Object> rec = JsonCodec.obj();
+                    rec.put("name", name.trim().toLowerCase());
+                    rec.put("contentHash", contentHash.toLowerCase());
+                    rec.put("owner", from);
+                    rec.put("blockIndex", blockIndex);
+                    rec.put("updatedAt", JsonCodec.getLong(tx, "timestamp", 0L));
+                    rec.put("txId", JsonCodec.getString(tx, "id", ""));
+                    Map<String, Object> data = JsonCodec.getMap(tx, "data");
+                    if (data != null) {
+                        rec.put("isPublic", JsonCodec.getBoolean(data, "isPublic", false));
+                        String pk = JsonCodec.getString(data, "publicReadKey", null);
+                        if (pk != null && CryptoUtil.isHexKey64(pk)) {
+                            rec.put("publicReadKey", pk);
+                        }
+                        String title = JsonCodec.getString(data, "title", null);
+                        if (title != null) rec.put("title", title);
+                    } else {
+                        rec.put("isPublic", false);
+                    }
+                    names.put(name.trim().toLowerCase(), rec);
+                }
+            }
+        }
+    }
+
+    public static double roundCoins(double value) {
+        double r = Math.round(value * 1e8) / 1e8;
+        return r == 0.0 ? 0.0 : r;
+    }
+
+    public synchronized void queueTx(Map<String, Object> tx) {
+        String id = JsonCodec.getString(tx, "id", null);
+        if (id != null && !id.isEmpty() && mempool.size() < 500) {
+            mempool.put(id, tx);
+        }
+    }
+
+    public synchronized Map<String, Object> resolveName(String rawName) {
+        if (rawName == null) return null;
+        return names.get(rawName.trim().toLowerCase());
+    }
+
+    public synchronized List<Map<String, Object>> listPublicDomains() {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> rec : names.values()) {
+            if (JsonCodec.getBoolean(rec, "isPublic", false)) {
+                out.add(rec);
+            }
+        }
+        return out;
+    }
+
+    public synchronized boolean applyVerifiedNameProof(Map<String, Object> tx, int blockIndex, int txIndex,
+                                                       List<Object> merkleProof) {
+        if (tx == null || blockIndex < 1 || blockIndex >= headers.size()) return false;
+        Map<String, Object> hdr = headers.get(blockIndex);
+        String txId = JsonCodec.getString(tx, "id", null);
+        if (txId == null || !txId.equals(calculateTxId(tx))) return false;
+        String merkleRoot = JsonCodec.getString(hdr, "merkleRoot", "");
+        if (!verifyMerkleProof(txId, merkleRoot, merkleProof, txIndex)) return false;
+
+        String name = JsonCodec.getString(tx, "name", null);
+        String contentHash = JsonCodec.getString(tx, "contentHash", null);
+        if (!isValidVirtualName(name) || !CryptoUtil.isHash64(contentHash)) return false;
+        String norm = name.trim().toLowerCase();
+        Map<String, Object> existing = names.get(norm);
+        if (existing != null && JsonCodec.getLong(existing, "blockIndex", -1L) > blockIndex) {
+            return true;
+        }
+        Map<String, Object> rec = JsonCodec.obj();
+        rec.put("name", norm);
+        rec.put("contentHash", contentHash.toLowerCase());
+        rec.put("owner", JsonCodec.getString(tx, "from", ""));
+        rec.put("blockIndex", (long) blockIndex);
+        rec.put("updatedAt", JsonCodec.getLong(tx, "timestamp", 0L));
+        rec.put("txId", txId);
+        Map<String, Object> data = JsonCodec.getMap(tx, "data");
+        if (data != null) {
+            rec.put("isPublic", JsonCodec.getBoolean(data, "isPublic", false));
+            String pk = JsonCodec.getString(data, "publicReadKey", null);
+            if (pk != null && CryptoUtil.isHexKey64(pk)) {
+                rec.put("publicReadKey", pk);
+            }
+            String title = JsonCodec.getString(data, "title", null);
+            if (title != null) rec.put("title", title);
+        } else {
+            rec.put("isPublic", false);
+        }
+        names.put(norm, rec);
+        return true;
+    }
+
+    /**
+     * Mines a valid headerVersion=2 PoW block containing the 2-token REWARD tx plus mempool txs.
+     * Respects shouldStop immediately when battery/network mode drops out of full mode.
+     */
+    public Map<String, Object> mineNextBlock(String minerAddress, AtomicBoolean shouldStop) {
+        long index;
+        String prevHash;
+        long timestamp;
+        List<Object> txs = new ArrayList<>();
+        synchronized (this) {
+            long wait = getMsUntilNextBlock(System.currentTimeMillis());
+            if (wait > 0L) return null;
+            Map<String, Object> latest = fullChain.get(fullChain.size() - 1);
+            index = JsonCodec.getLong(latest, "index", 0L) + 1L;
+            prevHash = JsonCodec.getString(latest, "hash", ZERO_HASH);
+            timestamp = Math.max(System.currentTimeMillis(), JsonCodec.getLong(latest, "timestamp", 0L));
+            txs.add(buildRewardTx(minerAddress, DEFAULT_MINING_REWARD, index, timestamp));
+        }
+
+        String merkleRoot = computeMerkleRoot(txs);
+        String prefix = targetPrefix(difficulty);
+        Map<String, Object> block = JsonCodec.obj();
+        block.put("headerVersion", 2L);
+        block.put("index", index);
+        block.put("timestamp", timestamp);
+        block.put("transactions", txs);
+        block.put("previousHash", prevHash);
+        block.put("difficulty", (long) difficulty);
+        block.put("merkleRoot", merkleRoot);
+
+        long nonce = 0L;
+        while (!shouldStop.get()) {
+            block.put("nonce", nonce);
+            String hash = calculateHeaderHashV2(block);
+            if (hash.startsWith(prefix)) {
+                block.put("hash", hash);
+                synchronized (this) {
+                    if (fullChain.size() != index) {
+                        return null; // Chain advanced while mining.
+                    }
+                    if (!addBlock(block)) {
+                        return null;
+                    }
+                }
+                return block;
+            }
+            nonce++;
+            if ((nonce & 0x3FFF) == 0L) {
+                Thread.yield();
+            }
+        }
+        return null;
+    }
+
+    private static Map<String, Object> buildRewardTx(String minerAddress, double amount, long nonce, long timestamp) {
+        Map<String, Object> tx = JsonCodec.obj();
+        tx.put("type", "REWARD");
+        tx.put("from", "NETWORK");
+        tx.put("to", minerAddress);
+        tx.put("amount", amount);
+        tx.put("name", null);
+        tx.put("contentHash", null);
+        tx.put("data", null);
+        tx.put("nonce", nonce);
+        tx.put("timestamp", timestamp);
+        tx.put("publicKey", null);
+        tx.put("byteSize", 0L);
+        tx.put("gas", 0L);
+        tx.put("gasPrice", 0L);
+        tx.put("fee", 0L);
+        tx.put("signature", null);
+        tx.put("id", calculateTxId(tx));
+        return tx;
+    }
+
+    public synchronized void putManifest(String contentHash, Map<String, Object> manifest) {
+        if (CryptoUtil.isHash64(contentHash) && manifest != null) {
+            manifests.put(contentHash, manifest);
+        }
+    }
+
+    public synchronized Map<String, Object> getManifest(String contentHash) {
+        return manifests.get(contentHash);
+    }
+
+    public synchronized void putChunk(String hash, byte[] bytes) {
+        if (!CryptoUtil.isHash64(hash) || bytes == null) return;
+        if (!CryptoUtil.sha256Hex(bytes).equals(hash)) {
+            throw new IllegalArgumentException("Chunk SHA-256 mismatch");
+        }
+        long now = System.currentTimeMillis();
+        evictExpiredChunks(now);
+        CacheEntry prev = chunkCache.remove(hash);
+        if (prev != null) chunkCacheBytes -= prev.data.length;
+        if (bytes.length <= MAX_CACHE_BYTES) {
+            while (chunkCacheBytes + bytes.length > MAX_CACHE_BYTES && !chunkCache.isEmpty()) {
+                Map.Entry<String, CacheEntry> eldest = chunkCache.entrySet().iterator().next();
+                chunkCacheBytes -= eldest.getValue().data.length;
+                chunkCache.remove(eldest.getKey());
+            }
+            chunkCache.put(hash, new CacheEntry(bytes, now));
+            chunkCacheBytes += bytes.length;
+        }
+    }
+
+    public synchronized byte[] getChunk(String hash) {
+        evictExpiredChunks(System.currentTimeMillis());
+        CacheEntry entry = chunkCache.get(hash);
+        return entry != null ? entry.data : null;
+    }
+
+    private void evictExpiredChunks(long now) {
+        List<String> expired = new ArrayList<>();
+        for (Map.Entry<String, CacheEntry> e : chunkCache.entrySet()) {
+            if (now - e.getValue().storedAt > CACHE_TTL_MS) {
+                expired.add(e.getKey());
+            }
+        }
+        for (String k : expired) {
+            CacheEntry removed = chunkCache.remove(k);
+            if (removed != null) chunkCacheBytes -= removed.data.length;
+        }
+    }
+
+    public synchronized int getChunkCacheBytes() {
+        return chunkCacheBytes;
+    }
+}
