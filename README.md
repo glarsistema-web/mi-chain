@@ -16,7 +16,7 @@ irm https://raw.githubusercontent.com/glarsistema-web/mi-chain/main/install.ps1 
 curl -fsSL https://raw.githubusercontent.com/glarsistema-web/mi-chain/main/install.sh | sh
 ```
 
-*(Para conectarte a un nodo bootstrap específico, define `CHAIN_BOOTSTRAP` antes de ejecutar, y agrega `-Local` / `CHAIN_LOCAL=1` si usan red local o VPN privada tipo Tailscale/WireGuard.)*
+*(Para conectarte a uno o varios nodos bootstrap, define `CHAIN_BOOTSTRAP`; agrega `-Local` / `CHAIN_LOCAL=1` en red local o VPN privada, y usa `-Profile mobile` / `CHAIN_PROFILE=mobile` o `-HybridMode light|full|auto` / `CHAIN_HYBRID_MODE` si quieres perfil móvil/ligero.)*
 
 Ejemplo en Windows con bootstrap:
 ```powershell
@@ -45,7 +45,40 @@ Al finalizar la instalación, el nodo arranca silenciosamente en segundo plano c
 - **`3`** — Ver y controlar el **proceso de minado** en vivo (`chain-minar`).
 - **`4`** — Controlar el **servicio en segundo plano** e inicio automático al encender el equipo (`chain-servicio`).
 - **`5`** — Ver el **directorio web local** (`http://127.0.0.1:4001/`) con las páginas `.chain` públicas de la red.
+- **`6`** — Consultar y cambiar el **modo híbrido**, obtener el enlace **`--join` (`chain://...`)** y revisar el **buzón relay**.
 - **`0`** — Salir del menú (el nodo sigue trabajando en segundo plano).
+
+## Modos de operación híbridos (`pc` vs `mobile`, Ligero vs Completo/Minero)
+
+El núcleo (`index.js`, `p2p.js`, `storage.js`, `blockchain.js`, `dns.js`) soporta operación dual mediante `--profile` (`pc` | `mobile`) y `--hybrid-mode` (`auto` | `light` | `full`):
+
+| Perfil | Condición | Modo efectivo | Comportamiento |
+| :--- | :--- | :--- | :--- |
+| **`pc`** (por defecto) | Siempre (salvo `--hybrid-mode light`) | **`full`** | Minado continuo, almacenamiento permanente de bloques y chunks, relay P2P y puente NAT/CGNAT activos. |
+| **`mobile`** | Con batería o datos móviles (`--charging false` o `--network cellular`) | **`light`** | Sincroniza **solo cabeceras** (`headers.json`, sin sobrescribir `chain.json`), resuelve dominios `.chain` vía pruebas Merkle (`RESOLVE_NAME`/`NAME_PROOF`), descarga fragmentos por menor RTT con validación SHA-256 y caché temporal LRU/TTL en memoria, y mantiene DNS local UDP + gateway de solo lectura. Bloquea minado y escrituras (`409 Conflict`). |
+| **`mobile`** | **`--charging true` y `--network wifi`** | **`full`** | Habilita minado, almacenamiento completo y retransmisión P2P; al desconectar carga o Wi-Fi vuelve automáticamente a `light` deteniendo el minado al instante. |
+
+### Ejemplos rápidos de arranque híbrido
+
+```sh
+# Nodo móvil en modo ligero diario con DNS local embebido (puerto efímero o --dns-port)
+node index.js nodo --profile mobile --hybrid-mode auto --bootstrap ws://IP_BOOTSTRAP:3001
+
+# Simular conexión a cargador + Wi-Fi en caliente vía API local (127.0.0.1:4001)
+curl -X POST http://127.0.0.1:4001/mode -H "Content-Type: application/json" \
+  -d '{"profile":"mobile","charging":true,"networkType":"wifi"}'
+```
+
+## Puente híbrido PC-relay (NAT/CGNAT) y conexiones fáciles
+
+Los nodos `pc` (y móviles en modo `full`) actúan automáticamente como **relays cifrados** para nodos detrás de NAT o CGNAT:
+
+- **`PEER_EXCHANGE` con atestación X25519 firmada:** cada nodo firma su clave pública X25519 con su clave ECDSA para evitar ataques MITM por parte de relays y anuncia qué pares son alcanzables vía `viaRelayNodeIds`.
+- **Buzón de paso cifrado extremo a extremo (`onion.js` + `p2p.js`):** los mensajes y solicitudes de fragmentos/manifiestos/nombres (`RELAY_SEND`, `RELAY_DELIVER`, `RELAY_POLL`) van cifrados con X25519 + HKDF-SHA256 + AES-256-GCM y firmados con ECDSA. El relay nunca puede leer ni alterar el contenido, y retiene mensajes en cola con cuotas por par y TTL si el destinatario está temporalmente desconectado.
+- **Conexión en un paso (`--bootstrap` / `--join`):**
+  - Obtén el token compacto desde cualquier nodo PC activo: `GET http://127.0.0.1:4001/connect-info` (devuelve `endpoint`, `connectString` en formato `chain://...` y `bootstrapCommand`).
+  - Conecta un nuevo nodo con `node index.js nodo --profile mobile --join "chain://..."` o dinámicamente con `POST /peers/connect` (`{"target":"chain://..."}`).
+  - Envía y consulta mensajes cifrados vía relay con `POST /relay/send` y `GET /relay/mailbox?poll=true`.
 
 ## Portal web local y páginas `.chain` públicas vs privadas
 
