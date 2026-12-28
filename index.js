@@ -2522,7 +2522,7 @@ function createApiServer({
             relayCapable: Boolean(p2p.relayCapable && modeInfo.effectiveMode !== 'light'),
             operationMode: modeInfo.effectiveMode,
           },
-          ...p2p.getConnectedPeers().map((peer) => ({
+          ...(typeof p2p.getPeers === 'function' ? p2p.getPeers() : []).map((peer) => ({
             nodeId: peer.nodeId,
             relayCapable: peer.operationMode !== 'light' && peer.relayCapable !== false,
             operationMode: peer.operationMode || 'full',
