@@ -112,7 +112,7 @@ public final class MainActivity extends Activity {
         scroll.addView(root);
 
         root.addView(label("Mi-Chain · Nodo P2P Cifrado", 22, "#f8fafc", true));
-        root.addView(label("v1.0.5 · Auto-descubrimiento cifrado · Rotacion VPS", 13, "#94a3b8", false));
+        root.addView(label("v1.0.6 · Auto-descubrimiento cifrado · Rotacion VPS", 13, "#94a3b8", false));
 
         // Status & countdown card
         LinearLayout statusCard = card();

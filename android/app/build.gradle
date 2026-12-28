@@ -2,6 +2,12 @@ plugins {
     id 'com.android.application'
 }
 
+def ksFile = System.getenv('ANDROID_KEYSTORE_FILE')
+def ksPass = System.getenv('ANDROID_KEYSTORE_PASSWORD')
+def ksAlias = System.getenv('ANDROID_KEY_ALIAS')
+def keyPass = System.getenv('ANDROID_KEY_PASSWORD')
+def hasPersistentKeystore = ksFile && file(ksFile).exists() && ksPass && ksAlias && keyPass
+
 android {
     namespace 'chain.mi.node'
     compileSdk 34
@@ -10,18 +16,36 @@ android {
         applicationId 'chain.mi.node'
         minSdk 26
         targetSdk 34
-        versionCode 6
-        versionName '1.0.5'
+        versionCode 7
+        versionName '1.0.6'
+    }
+
+    signingConfigs {
+        if (hasPersistentKeystore) {
+            persistent {
+                storeFile file(ksFile)
+                storePassword ksPass
+                keyAlias ksAlias
+                keyPassword keyPass
+                storeType 'PKCS12'
+            }
+        }
     }
 
     buildTypes {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasPersistentKeystore) {
+                signingConfig signingConfigs.persistent
+            }
         }
         debug {
             applicationIdSuffix '.debug'
             versionNameSuffix '-debug'
+            if (hasPersistentKeystore) {
+                signingConfig signingConfigs.persistent
+            }
         }
     }
 
