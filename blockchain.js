@@ -700,6 +700,147 @@ function calculateMerkleRoot(transactions) {
   return level[0];
 }
 
+function calculateHeaderHash(header) {
+  if (!header || typeof header !== 'object' || Array.isArray(header)) {
+    throw new TypeError('Header must be a plain object');
+  }
+  return hashData({
+    headerVersion: 2,
+    index: header.index,
+    timestamp: header.timestamp,
+    previousHash: header.previousHash,
+    merkleRoot: header.merkleRoot,
+    nonce: header.nonce,
+    difficulty: header.difficulty,
+  });
+}
+
+function extractBlockHeader(block) {
+  if (!block || typeof block !== 'object' || Array.isArray(block)) {
+    throw new TypeError('Block must be an object');
+  }
+  const headerVersion = block.index === 0 ? 1 : (block.headerVersion === 2 ? 2 : 1);
+  const txCount = Array.isArray(block.transactions)
+    ? block.transactions.length
+    : Number.isInteger(block.txCount) && block.txCount >= 0
+      ? block.txCount
+      : 0;
+
+  const header = {
+    headerVersion,
+    index: block.index,
+    timestamp: block.timestamp,
+    previousHash: block.previousHash,
+    merkleRoot: block.merkleRoot,
+    nonce: block.nonce,
+    difficulty: block.difficulty,
+    hash: block.hash,
+    txCount,
+  };
+
+  if (block.index > 0 && headerVersion !== 2 && Array.isArray(block.transactions)) {
+    header.transactions = block.transactions.map((tx) =>
+      typeof tx.toJSON === 'function' ? tx.toJSON() : tx
+    );
+  }
+
+  return header;
+}
+
+function computeMerkleProof(transactions, txId) {
+  if (
+    !Array.isArray(transactions) ||
+    transactions.length === 0 ||
+    typeof txId !== 'string' ||
+    txId.length === 0
+  ) {
+    return null;
+  }
+
+  let level = transactions.map((tx) => {
+    if (tx instanceof Transaction) {
+      return typeof tx.id === 'string' && tx.id.length > 0 ? tx.id : tx.calculateId();
+    }
+    const parsed = Transaction.fromJSON(tx);
+    return typeof parsed.id === 'string' && parsed.id.length > 0
+      ? parsed.id
+      : parsed.calculateId();
+  });
+
+  const txIndex = level.indexOf(txId);
+  if (txIndex === -1) {
+    return null;
+  }
+
+  const proof = [];
+  let idx = txIndex;
+
+  while (level.length > 1) {
+    const next = [];
+    for (let i = 0; i < level.length; i += 2) {
+      const left = level[i];
+      const right = i + 1 < level.length ? level[i + 1] : left;
+      if (i === idx || i + 1 === idx) {
+        if (idx % 2 === 0) {
+          proof.push({ side: 'right', hash: right });
+        } else {
+          proof.push({ side: 'left', hash: left });
+        }
+      }
+      next.push(hashData(left + right));
+    }
+    idx = Math.floor(idx / 2);
+    level = next;
+  }
+
+  return { txIndex, proof };
+}
+
+function verifyMerkleProof(txId, merkleRoot, proof, txIndex = null) {
+  if (!isValidContentHash(txId) || !isValidContentHash(merkleRoot) || !Array.isArray(proof)) {
+    return false;
+  }
+
+  const checkIndex = txIndex !== null && txIndex !== undefined;
+  let idx = 0;
+  if (checkIndex) {
+    if (!Number.isInteger(txIndex) || txIndex < 0) {
+      return false;
+    }
+    idx = txIndex;
+  }
+
+  let current = txId;
+  for (const step of proof) {
+    if (!step || typeof step !== 'object' || Array.isArray(step)) {
+      return false;
+    }
+    if (step.side !== 'left' && step.side !== 'right') {
+      return false;
+    }
+    if (!isValidContentHash(step.hash)) {
+      return false;
+    }
+    if (checkIndex) {
+      const expectedSide = idx % 2 === 0 ? 'right' : 'left';
+      if (step.side !== expectedSide) {
+        return false;
+      }
+      idx = Math.floor(idx / 2);
+    }
+    current =
+      step.side === 'left'
+        ? hashData(step.hash + current)
+        : hashData(current + step.hash);
+  }
+
+  if (checkIndex && idx !== 0) {
+    return false;
+  }
+
+  return current === merkleRoot;
+}
+
 class Block {
   constructor({
     index = 0,
@@ -710,10 +851,24 @@ class Block {
     difficulty = DEFAULT_DIFFICULTY,
     merkleRoot = null,
     hash = null,
+    headerVersion = null,
   } = {}) {
     if (!Array.isArray(transactions)) {
       throw new TypeError('Block transactions must be an array');
     }
+    if (index === 0) {
+      if (headerVersion !== null && headerVersion !== undefined && headerVersion !== 1) {
+        throw new RangeError(`Genesis block headerVersion must be 1, got ${headerVersion}`);
+      }
+      this.headerVersion = 1;
+    } else if (headerVersion === null || headerVersion === undefined) {
+      this.headerVersion = 2;
+    } else if (headerVersion === 1 || headerVersion === 2) {
+      this.headerVersion = headerVersion;
+    } else {
+      throw new RangeError(`Unsupported block headerVersion: ${headerVersion}`);
+    }
+
     this.index = index;
     this.timestamp = timestamp;
     this.transactions = transactions.map((tx) =>
@@ -730,6 +885,9 @@ class Block {
   }
 
   calculateHash() {
+    if (this.index > 0 && this.headerVersion === 2) {
+      return calculateHeaderHash(this);
+    }
     return hashData({
       index: this.index,
       timestamp: this.timestamp,
@@ -821,7 +979,7 @@ class Block {
   }
 
   toJSON() {
-    return {
+    const obj = {
       index: this.index,
       timestamp: this.timestamp,
       transactions: this.transactions.map((tx) => tx.toJSON()),
@@ -831,6 +989,10 @@ class Block {
       merkleRoot: this.merkleRoot,
       hash: this.hash,
     };
+    if (this.index > 0 && this.headerVersion === 2) {
+      obj.headerVersion = 2;
+    }
+    return obj;
   }
 
   static fromJSON(obj) {
@@ -849,6 +1011,12 @@ class Block {
       difficulty: obj.difficulty,
       merkleRoot: obj.merkleRoot,
       hash: obj.hash,
+      headerVersion:
+        obj.index === 0
+          ? 1
+          : obj.headerVersion === undefined || obj.headerVersion === null
+            ? 1
+            : obj.headerVersion,
     });
   }
 }
@@ -1035,7 +1203,448 @@ class Blockchain {
     this.genesisTimestamp = genesisTimestamp;
 
     this.chain = [this.createGenesisBlock()];
+    this.headers = this.chain.map(extractBlockHeader);
+    this.verifiedNameCache = new Map();
     this.pendingTransactions = [];
+  }
+
+  _syncHeadersAfterBlockAdded(block) {
+    const hdr = extractBlockHeader(block);
+    if (this.headers.length === block.index) {
+      this.headers.push(hdr);
+    } else if (block.index < this.headers.length) {
+      const diverged = this.headers[block.index].hash !== hdr.hash;
+      this.headers[block.index] = hdr;
+      if (diverged) {
+        this.headers = this.chain.map(extractBlockHeader);
+        for (const [domain, rec] of this.verifiedNameCache.entries()) {
+          if (rec.blockIndex >= block.index) {
+            this.verifiedNameCache.delete(domain);
+          }
+        }
+      }
+    }
+  }
+
+  getLatestHeader() {
+    return this.headers[this.headers.length - 1];
+  }
+
+  getHeaderHeight() {
+    const latest = this.getLatestHeader();
+    return latest ? latest.index : 0;
+  }
+
+  getHeaderCumulativeWork(headers = this.headers) {
+    if (!Array.isArray(headers)) {
+      throw new TypeError('headers must be an array');
+    }
+    let work = 0n;
+    for (const h of headers) {
+      if (!h || typeof h !== 'object' || !Number.isInteger(h.difficulty) || h.difficulty < 0) {
+        throw new TypeError('Each header must have a valid non-negative integer difficulty');
+      }
+      work += 16n ** BigInt(h.difficulty);
+    }
+    return work;
+  }
+
+  validateHeader(header, prevHeader, { isGenesis = false } = {}) {
+    if (!header || typeof header !== 'object' || Array.isArray(header)) {
+      return { valid: false, reason: 'Header must be a plain object' };
+    }
+    if (!Number.isInteger(header.index) || header.index < 0) {
+      return { valid: false, reason: 'Header index must be a non-negative integer' };
+    }
+    if (
+      typeof header.timestamp !== 'number' ||
+      !Number.isFinite(header.timestamp) ||
+      header.timestamp < 0
+    ) {
+      return { valid: false, reason: 'Header timestamp must be a non-negative finite number' };
+    }
+    if (!Number.isInteger(header.nonce) || header.nonce < 0) {
+      return { valid: false, reason: 'Header nonce must be a non-negative integer' };
+    }
+    if (!Number.isInteger(header.difficulty) || header.difficulty < 0) {
+      return { valid: false, reason: 'Header difficulty must be a non-negative integer' };
+    }
+    if (!isValidContentHash(header.previousHash)) {
+      return { valid: false, reason: 'Header previousHash must be a 64-char hex hash' };
+    }
+    if (!isValidContentHash(header.merkleRoot)) {
+      return { valid: false, reason: 'Header merkleRoot must be a 64-char hex hash' };
+    }
+    if (!isValidContentHash(header.hash)) {
+      return { valid: false, reason: 'Header hash must be a 64-char hex hash' };
+    }
+
+    if (isGenesis) {
+      const genesis = this.chain[0];
+      if (header.index !== 0) {
+        return { valid: false, reason: 'Genesis header index must be 0' };
+      }
+      if (header.previousHash !== genesis.previousHash) {
+        return { valid: false, reason: 'Genesis header previousHash must match local genesis previousHash' };
+      }
+      if (header.difficulty !== genesis.difficulty) {
+        return { valid: false, reason: 'Genesis header difficulty must match local genesis difficulty' };
+      }
+      if (header.timestamp !== genesis.timestamp) {
+        return { valid: false, reason: 'Genesis header timestamp must match local genesis timestamp' };
+      }
+      if (header.nonce !== genesis.nonce) {
+        return { valid: false, reason: 'Genesis header nonce must match local genesis nonce' };
+      }
+      if (header.merkleRoot !== genesis.merkleRoot) {
+        return { valid: false, reason: 'Genesis header merkleRoot must match local genesis merkleRoot' };
+      }
+      if (header.hash !== genesis.hash) {
+        return { valid: false, reason: 'Genesis header hash does not match local genesis hash' };
+      }
+      if (header.headerVersion !== undefined && header.headerVersion !== 1) {
+        return { valid: false, reason: 'Genesis header headerVersion must be 1' };
+      }
+      return { valid: true, reason: null };
+    }
+
+    if (!prevHeader || typeof prevHeader !== 'object') {
+      return { valid: false, reason: 'Previous header is required for validation' };
+    }
+    if (header.index !== prevHeader.index + 1) {
+      return {
+        valid: false,
+        reason: `Header index mismatch (expected ${prevHeader.index + 1}, got ${header.index})`,
+      };
+    }
+    if (header.previousHash !== prevHeader.hash) {
+      return { valid: false, reason: 'Header previousHash does not match previous header hash' };
+    }
+    if (header.difficulty < this.difficulty) {
+      return {
+        valid: false,
+        reason: `Header difficulty (${header.difficulty}) is below required (${this.difficulty})`,
+      };
+    }
+    if (header.timestamp < prevHeader.timestamp - MAX_BACKWARDS_TIMESTAMP_DRIFT_MS) {
+      return {
+        valid: false,
+        reason: 'Header timestamp is too far behind previous header timestamp',
+      };
+    }
+    if (
+      this.minBlockIntervalMs > 0 &&
+      prevHeader.index >= 1 &&
+      header.timestamp < prevHeader.timestamp + this.minBlockIntervalMs
+    ) {
+      const earliestAllowed = prevHeader.timestamp + this.minBlockIntervalMs;
+      return {
+        valid: false,
+        reason: `Header timestamp violates minimum block interval (${this.minBlockIntervalMs}ms; earliest allowed ${earliestAllowed}, got ${header.timestamp})`,
+      };
+    }
+
+    const target = '0'.repeat(header.difficulty);
+    if (!header.hash.startsWith(target)) {
+      return { valid: false, reason: 'Header hash does not meet PoW difficulty target' };
+    }
+
+    if (header.headerVersion === 2) {
+      const expectedHash = calculateHeaderHash(header);
+      if (header.hash !== expectedHash) {
+        return { valid: false, reason: 'Header hash does not match calculated v2 header hash' };
+      }
+      return { valid: true, reason: null };
+    }
+
+    // Legacy v1 header commitment validation requires full transactions
+    if (!Array.isArray(header.transactions)) {
+      return {
+        valid: false,
+        reason: 'Legacy v1 header requires transactions array to verify merkleRoot commitment',
+      };
+    }
+
+    let legacyBlock;
+    try {
+      legacyBlock = Block.fromJSON({
+        index: header.index,
+        timestamp: header.timestamp,
+        transactions: header.transactions,
+        previousHash: header.previousHash,
+        nonce: header.nonce,
+        difficulty: header.difficulty,
+        merkleRoot: header.merkleRoot,
+        hash: header.hash,
+        headerVersion: 1,
+      });
+    } catch (err) {
+      return { valid: false, reason: `Malformed legacy v1 header transactions: ${err.message}` };
+    }
+
+    const expectedMerkle = calculateMerkleRoot(legacyBlock.transactions);
+    if (header.merkleRoot !== expectedMerkle) {
+      return { valid: false, reason: 'Legacy v1 header merkleRoot does not match transactions' };
+    }
+    if (header.hash !== legacyBlock.calculateHash()) {
+      return { valid: false, reason: 'Legacy v1 header hash does not match calculated block hash' };
+    }
+
+    return { valid: true, reason: null };
+  }
+
+  addHeader(header) {
+    const prevHeader = this.getLatestHeader();
+    const validation = this.validateHeader(header, prevHeader);
+    if (!validation.valid) {
+      return { added: false, reason: validation.reason };
+    }
+    const normalized = extractBlockHeader(header);
+    this.headers.push(normalized);
+    return { added: true, header: normalized };
+  }
+
+  replaceHeaders(candidateHeaders) {
+    if (!Array.isArray(candidateHeaders) || candidateHeaders.length === 0) {
+      return {
+        replaced: false,
+        reason: 'Candidate headers must be a non-empty array',
+        length: this.headers.length,
+      };
+    }
+
+    const genesisCheck = this.validateHeader(candidateHeaders[0], null, { isGenesis: true });
+    if (!genesisCheck.valid) {
+      return {
+        replaced: false,
+        reason: `Candidate genesis header invalid: ${genesisCheck.reason}`,
+        length: this.headers.length,
+      };
+    }
+
+    const normalized = [extractBlockHeader(candidateHeaders[0])];
+    for (let i = 1; i < candidateHeaders.length; i += 1) {
+      const check = this.validateHeader(candidateHeaders[i], candidateHeaders[i - 1]);
+      if (!check.valid) {
+        return {
+          replaced: false,
+          reason: `Candidate header invalid at index ${i}: ${check.reason}`,
+          length: this.headers.length,
+        };
+      }
+      normalized.push(extractBlockHeader(candidateHeaders[i]));
+    }
+
+    const candidateWork = this.getHeaderCumulativeWork(normalized);
+    const localWork = this.getHeaderCumulativeWork(this.headers);
+
+    if (
+      !(
+        candidateWork > localWork ||
+        (candidateWork === localWork && normalized.length > this.headers.length)
+      )
+    ) {
+      return {
+        replaced: false,
+        reason: 'Candidate headers do not have greater cumulative work',
+        length: this.headers.length,
+      };
+    }
+
+    const minLen = Math.min(this.headers.length, normalized.length);
+    let forkIndex = minLen;
+    for (let i = 0; i < minLen; i += 1) {
+      if (this.headers[i].hash !== normalized[i].hash) {
+        forkIndex = i;
+        break;
+      }
+    }
+
+    for (const [domain, record] of this.verifiedNameCache.entries()) {
+      if (record.blockIndex >= forkIndex) {
+        this.verifiedNameCache.delete(domain);
+      }
+    }
+
+    this.headers = normalized;
+    return { replaced: true, length: this.headers.length, forkIndex };
+  }
+
+  applyVerifiedNameProof({ tx, blockIndex, txIndex = 0, merkleProof } = {}) {
+    if (!Number.isInteger(blockIndex) || blockIndex < 0 || blockIndex >= this.headers.length) {
+      return { applied: false, reason: `Header blockIndex out of range: ${blockIndex}` };
+    }
+    if (!Number.isInteger(txIndex) || txIndex < 0) {
+      return { applied: false, reason: `Invalid txIndex: ${txIndex}` };
+    }
+
+    let parsedTx;
+    try {
+      parsedTx =
+        tx instanceof Transaction
+          ? Transaction.fromJSON(tx.toJSON())
+          : Transaction.fromJSON(tx);
+    } catch (err) {
+      return { applied: false, reason: `Malformed transaction: ${err.message}` };
+    }
+
+    if (
+      parsedTx.type !== TX_TYPES.REGISTER_NAME &&
+      parsedTx.type !== TX_TYPES.UPDATE_NAME
+    ) {
+      return {
+        applied: false,
+        reason: `Unsupported transaction type for name proof: ${parsedTx.type}`,
+      };
+    }
+
+    const txValidation = parsedTx.validateDetailed({
+      ...this._getGasOptions(),
+      requireExpectedGasConfig: true,
+    });
+    if (!txValidation.valid) {
+      return { applied: false, reason: `Invalid transaction: ${txValidation.reason}` };
+    }
+
+    const header = this.headers[blockIndex];
+    if (!verifyMerkleProof(parsedTx.id, header.merkleRoot, merkleProof, txIndex)) {
+      return { applied: false, reason: 'Invalid Merkle proof for name transaction' };
+    }
+
+    const existing = this.verifiedNameCache.get(parsedTx.name) || null;
+    if (existing) {
+      if (
+        blockIndex < existing.blockIndex ||
+        (blockIndex === existing.blockIndex && txIndex <= existing.txIndex)
+      ) {
+        return {
+          applied: false,
+          reason: `Stale name proof rejected for '${parsedTx.name}' (${blockIndex}:${txIndex} <= ${existing.blockIndex}:${existing.txIndex})`,
+        };
+      }
+      if (parsedTx.type === TX_TYPES.REGISTER_NAME) {
+        return {
+          applied: false,
+          reason: `Virtual name '${parsedTx.name}' is already registered`,
+        };
+      }
+      if (parsedTx.type === TX_TYPES.UPDATE_NAME && parsedTx.from !== existing.owner) {
+        return {
+          applied: false,
+          reason: `Address '${parsedTx.from}' is not the verified owner of '${parsedTx.name}'`,
+        };
+      }
+    } else {
+      const chainRecord = this.resolveName(parsedTx.name);
+      if (
+        chainRecord &&
+        chainRecord.blockIndex < this.headers.length &&
+        this.chain[chainRecord.blockIndex] &&
+        this.headers[chainRecord.blockIndex].hash === this.chain[chainRecord.blockIndex].hash
+      ) {
+        if (blockIndex < chainRecord.blockIndex) {
+          return {
+            applied: false,
+            reason: `Stale name proof rejected for '${parsedTx.name}' against confirmed chain`,
+          };
+        }
+        if (
+          parsedTx.type === TX_TYPES.REGISTER_NAME &&
+          (chainRecord.blockIndex < blockIndex || parsedTx.id !== chainRecord.txId)
+        ) {
+          return {
+            applied: false,
+            reason: `Virtual name '${parsedTx.name}' is already registered`,
+          };
+        }
+        if (
+          parsedTx.type === TX_TYPES.UPDATE_NAME &&
+          chainRecord.blockIndex < blockIndex &&
+          parsedTx.from !== chainRecord.owner
+        ) {
+          return {
+            applied: false,
+            reason: `Address '${parsedTx.from}' is not the owner of '${parsedTx.name}'`,
+          };
+        }
+      }
+    }
+
+    const data =
+      parsedTx.data && typeof parsedTx.data === 'object' && !Array.isArray(parsedTx.data)
+        ? parsedTx.data
+        : {};
+    const publicReadKey =
+      typeof data.publicReadKey === 'string' && isValidContentHash(data.publicReadKey.toLowerCase())
+        ? data.publicReadKey.toLowerCase()
+        : null;
+    const isPublic = Boolean(data.isPublic && publicReadKey);
+    const title = typeof data.title === 'string' ? data.title : null;
+    const fileName = typeof data.fileName === 'string' ? data.fileName : null;
+
+    const record = {
+      name: parsedTx.name,
+      contentHash: parsedTx.contentHash,
+      owner: parsedTx.from,
+      updatedAt: parsedTx.timestamp,
+      blockIndex,
+      txIndex,
+      txId: parsedTx.id,
+      isPublic,
+      publicReadKey,
+      title,
+      fileName,
+      verifiedAtHeaderHeight: this.getHeaderHeight(),
+    };
+
+    this.verifiedNameCache.set(parsedTx.name, record);
+    return { applied: true, record: { ...record } };
+  }
+
+  exportHeadersJSON() {
+    return {
+      genesisHash: this.chain[0].hash,
+      difficulty: this.difficulty,
+      minBlockIntervalMs: this.minBlockIntervalMs,
+      headers: this.headers.map((h) => extractBlockHeader(h)),
+    };
+  }
+
+  loadHeadersJSON(data, { validate = true } = {}) {
+    const parsed = typeof data === 'string' ? JSON.parse(data) : data;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new TypeError('Headers JSON data must be an object');
+    }
+    if (!Array.isArray(parsed.headers) || parsed.headers.length === 0) {
+      throw new TypeError('Headers JSON must contain a non-empty headers array');
+    }
+    if (parsed.genesisHash !== undefined && parsed.genesisHash !== this.chain[0].hash) {
+      return {
+        loaded: false,
+        reason: 'Headers JSON genesisHash does not match local genesis hash',
+        length: this.headers.length,
+      };
+    }
+
+    if (validate) {
+      const res = this.replaceHeaders(parsed.headers);
+      return {
+        loaded: res.replaced,
+        reason: res.reason || null,
+        length: res.length,
+      };
+    }
+
+    if (parsed.headers[0].hash !== this.chain[0].hash) {
+      return {
+        loaded: false,
+        reason: 'Headers JSON genesis header hash does not match local genesis hash',
+        length: this.headers.length,
+      };
+    }
+
+    this.headers = parsed.headers.map(extractBlockHeader);
+    return { loaded: true, reason: null, length: this.headers.length };
   }
 
   getNextBlockAllowedAt() {
@@ -1412,6 +2021,7 @@ class Blockchain {
     }
 
     this.chain.push(block);
+    this._syncHeadersAfterBlockAdded(block);
     this.pendingTransactions = this.pendingTransactions.filter(
       (tx) => !includedIds.has(tx.id)
     );
@@ -1473,6 +2083,7 @@ class Blockchain {
     }
 
     this.chain.push(block);
+    this._syncHeadersAfterBlockAdded(block);
     this.pendingTransactions = this.pendingTransactions.filter(
       (tx) => !includedIds.has(tx.id)
     );
@@ -1693,6 +2304,7 @@ class Blockchain {
         : Block.fromJSON(blockInput);
 
     this.chain.push(block);
+    this._syncHeadersAfterBlockAdded(block);
     const includedIds = new Set(block.transactions.map((tx) => tx.id));
     this.pendingTransactions = this.pendingTransactions.filter(
       (tx) => !includedIds.has(tx.id)
@@ -1798,6 +2410,29 @@ class Blockchain {
       candidateWork > localWork ||
       (candidateWork === localWork && parsed.length > this.chain.length)
     ) {
+      const parsedHeaders = parsed.map(extractBlockHeader);
+      const minLen = Math.min(this.headers.length, parsedHeaders.length);
+      let forkIndex = minLen;
+      for (let i = 0; i < minLen; i += 1) {
+        if (this.headers[i].hash !== parsedHeaders[i].hash) {
+          forkIndex = i;
+          break;
+        }
+      }
+      for (const [domain, record] of this.verifiedNameCache.entries()) {
+        if (record.blockIndex >= forkIndex) {
+          this.verifiedNameCache.delete(domain);
+        }
+      }
+
+      const currentHeaderWork = this.getHeaderCumulativeWork(this.headers);
+      if (
+        candidateWork > currentHeaderWork ||
+        (candidateWork === currentHeaderWork && parsedHeaders.length >= this.headers.length)
+      ) {
+        this.headers = parsedHeaders;
+      }
+
       this.chain = parsed;
       this._prunePendingTransactions();
       return { replaced: true, length: this.chain.length };
@@ -1826,6 +2461,68 @@ class Blockchain {
     const state = this.getConfirmedState();
     const record = state.names.get(normalized);
     return record ? { ...record } : null;
+  }
+
+  resolveNameRecord(name) {
+    if (!isValidVirtualName(name)) {
+      return null;
+    }
+    const normalized = normalizeVirtualName(name);
+    const chainRecord = this.resolveName(normalized);
+    let enrichedChainRecord = null;
+
+    if (chainRecord) {
+      let tx = null;
+      let txIndex = 0;
+      const block = this.chain[chainRecord.blockIndex];
+      if (block && Array.isArray(block.transactions)) {
+        const idx = block.transactions.findIndex((t) => t && t.id === chainRecord.txId);
+        if (idx !== -1) {
+          tx = block.transactions[idx];
+          txIndex = idx;
+        }
+      }
+      const data =
+        tx && tx.data && typeof tx.data === 'object' && !Array.isArray(tx.data)
+          ? tx.data
+          : {};
+      const publicReadKey =
+        typeof data.publicReadKey === 'string' && isValidContentHash(data.publicReadKey.toLowerCase())
+          ? data.publicReadKey.toLowerCase()
+          : null;
+      const isPublic = Boolean(data.isPublic && publicReadKey);
+      const title = typeof data.title === 'string' ? data.title : null;
+      const fileName = typeof data.fileName === 'string' ? data.fileName : null;
+
+      enrichedChainRecord = {
+        name: chainRecord.name,
+        contentHash: chainRecord.contentHash,
+        owner: chainRecord.owner,
+        updatedAt: chainRecord.updatedAt,
+        blockIndex: chainRecord.blockIndex,
+        txIndex,
+        txId: chainRecord.txId,
+        isPublic,
+        publicReadKey,
+        title,
+        fileName,
+      };
+    }
+
+    const cached = this.verifiedNameCache.get(normalized) || null;
+    if (enrichedChainRecord && cached) {
+      if (cached.blockIndex > enrichedChainRecord.blockIndex) {
+        return { ...cached };
+      }
+      return { ...enrichedChainRecord };
+    }
+    if (enrichedChainRecord) {
+      return { ...enrichedChainRecord };
+    }
+    if (cached) {
+      return { ...cached };
+    }
+    return null;
   }
 
   getNameRegistry() {
@@ -1900,6 +2597,8 @@ class Blockchain {
     });
 
     bc.chain = data.chain.map((block) => Block.fromJSON(block));
+    bc.headers = bc.chain.map(extractBlockHeader);
+    bc.verifiedNameCache = new Map();
     bc.pendingTransactions = Array.isArray(data.pendingTransactions)
       ? data.pendingTransactions.map((tx) => Transaction.fromJSON(tx))
       : [];
@@ -1931,6 +2630,10 @@ module.exports = {
   roundCoins,
   calculateGas,
   calculateMerkleRoot,
+  calculateHeaderHash,
+  extractBlockHeader,
+  computeMerkleProof,
+  verifyMerkleProof,
   isValidVirtualName,
   isValidContentHash,
 };
