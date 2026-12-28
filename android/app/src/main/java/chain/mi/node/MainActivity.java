@@ -111,7 +111,7 @@ public final class MainActivity extends Activity {
         scroll.addView(root);
 
         root.addView(label("Mi-Chain · Nodo & VPN .chain", 22, "#f8fafc", true));
-        root.addView(label("v1.0.1 · DNS local sin root · 2 tokens / 20 min", 13, "#94a3b8", false));
+        root.addView(label("v1.0.2 · DNS local sin root · 2 tokens / 20 min", 13, "#94a3b8", false));
 
         // Status & mining countdown card
         LinearLayout statusCard = card();

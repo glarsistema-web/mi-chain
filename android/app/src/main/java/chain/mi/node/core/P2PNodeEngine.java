@@ -52,9 +52,10 @@ public final class P2PNodeEngine {
         public final String contentType;
         public final String fileName;
         public final byte[] data;
+        public final boolean fallbackPrevious;
 
         ResolvedContent(String name, String contentHash, long blockIndex, boolean isPublic,
-                        String contentType, String fileName, byte[] data) {
+                        String contentType, String fileName, byte[] data, boolean fallbackPrevious) {
             this.name = name;
             this.contentHash = contentHash;
             this.blockIndex = blockIndex;
@@ -62,6 +63,7 @@ public final class P2PNodeEngine {
             this.contentType = contentType;
             this.fileName = fileName;
             this.data = data;
+            this.fallbackPrevious = fallbackPrevious;
         }
     }
 
@@ -539,6 +541,24 @@ public final class P2PNodeEngine {
             if (!peer.handshaked) return;
 
             switch (type) {
+                case "GET_HEADERS":
+                    handleGetHeaders(peer, payload);
+                    break;
+                case "GET_CHAIN":
+                    handleGetChain(peer);
+                    break;
+                case "GET_MANIFEST":
+                    handleGetManifest(peer, payload);
+                    break;
+                case "NEW_MANIFEST":
+                    handleNewManifest(payload);
+                    break;
+                case "GET_CHUNK":
+                    handleGetChunk(peer, payload);
+                    break;
+                case "NEW_CHUNK":
+                    handleNewChunk(payload);
+                    break;
                 case "HEADERS":
                     handleHeaders(peer, payload);
                     break;
@@ -718,6 +738,111 @@ public final class P2PNodeEngine {
         if (fut != null) fut.complete(payload);
     }
 
+    private void handleGetHeaders(PeerConn peer, Map<String, Object> payload) {
+        int fromIndex = Math.max(0, JsonCodec.getInt(payload, "fromIndex", 0));
+        int limit = Math.max(1, Math.min(JsonCodec.getInt(payload, "limit", 500), 500));
+        List<Map<String, Object>> slice = chain.getHeadersSlice(fromIndex, limit);
+        boolean hasMore = (fromIndex + slice.size()) <= chain.getHeaderHeight();
+        Map<String, Object> out = JsonCodec.obj();
+        out.put("headers", new ArrayList<Object>(slice));
+        out.put("fromIndex", (long) fromIndex);
+        out.put("hasMore", hasMore);
+        String reqId = JsonCodec.getString(payload, "requestId", null);
+        if (reqId != null) out.put("requestId", reqId);
+        send(peer, "HEADERS", out);
+    }
+
+    private void handleGetChain(PeerConn peer) {
+        if (!modeStatus.fullStorageAllowed) {
+            Map<String, Object> err = JsonCodec.obj();
+            err.put("errorType", "LIGHT_NODE_NO_FULL_CHAIN");
+            err.put("reason", "LIGHT_NODE_NO_FULL_CHAIN");
+            err.put("message", "Light node does not serve full chain");
+            send(peer, "ERROR", err);
+            return;
+        }
+        Map<String, Object> out = JsonCodec.obj();
+        out.put("chain", new ArrayList<Object>(chain.getFullChainCopy()));
+        send(peer, "CHAIN", out);
+    }
+
+    private void handleNewManifest(Map<String, Object> payload) {
+        if (!modeStatus.fullStorageAllowed) return;
+        String contentHash = JsonCodec.getString(payload, "contentHash", null);
+        Map<String, Object> manifest = JsonCodec.getMap(payload, "manifest");
+        if (CryptoUtil.isHash64(contentHash) && manifest != null) {
+            chain.putManifest(contentHash, manifest, true);
+        }
+    }
+
+    private void handleGetManifest(PeerConn peer, Map<String, Object> payload) {
+        String reqId = JsonCodec.getString(payload, "requestId", null);
+        if (!modeStatus.fullStorageAllowed) {
+            sendErrorReply(peer, reqId, "LIGHT_NODE_NO_STORAGE", "Light node does not serve manifests");
+            return;
+        }
+        String contentHash = JsonCodec.getString(payload, "contentHash", null);
+        if (!CryptoUtil.isHash64(contentHash)) {
+            sendErrorReply(peer, reqId, "INVALID_CONTENT_HASH", "Invalid contentHash");
+            return;
+        }
+        Map<String, Object> manifest = chain.getManifest(contentHash);
+        if (manifest != null) {
+            Map<String, Object> out = JsonCodec.obj();
+            out.put("contentHash", contentHash);
+            out.put("manifest", manifest);
+            out.put("originNodeId", wallet.nodeId);
+            if (reqId != null) out.put("requestId", reqId);
+            send(peer, "MANIFEST", out);
+        }
+    }
+
+    private void handleNewChunk(Map<String, Object> payload) {
+        if (!modeStatus.fullStorageAllowed) return;
+        String hash = JsonCodec.getString(payload, "hash", null);
+        String dataB64 = JsonCodec.getString(payload, "data", null);
+        if (!CryptoUtil.isHash64(hash) || dataB64 == null) return;
+        if (!chain.isChunkReferencedByManifest(hash)) return;
+        try {
+            byte[] buf = Base64.getDecoder().decode(dataB64);
+            if (CryptoUtil.sha256Hex(buf).equals(hash)) {
+                chain.putChunk(hash, buf, true);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void handleGetChunk(PeerConn peer, Map<String, Object> payload) {
+        String reqId = JsonCodec.getString(payload, "requestId", null);
+        if (!modeStatus.fullStorageAllowed) {
+            sendErrorReply(peer, reqId, "LIGHT_NODE_NO_STORAGE", "Light node does not serve chunks");
+            return;
+        }
+        String hash = JsonCodec.getString(payload, "hash", null);
+        if (!CryptoUtil.isHash64(hash) || !chain.isChunkReferencedByManifest(hash)) {
+            sendErrorReply(peer, reqId, "CHUNK_NOT_IN_MANIFEST", "Chunk not referenced by any manifest");
+            return;
+        }
+        byte[] buf = chain.getChunk(hash);
+        if (buf != null) {
+            Map<String, Object> out = JsonCodec.obj();
+            out.put("hash", hash);
+            out.put("data", Base64.getEncoder().encodeToString(buf));
+            out.put("originNodeId", wallet.nodeId);
+            if (reqId != null) out.put("requestId", reqId);
+            send(peer, "CHUNK", out);
+        }
+    }
+
+    private void sendErrorReply(PeerConn peer, String reqId, String reason, String msg) {
+        Map<String, Object> err = JsonCodec.obj();
+        err.put("errorType", reason);
+        err.put("reason", reason);
+        err.put("message", msg);
+        if (reqId != null) err.put("requestId", reqId);
+        send(peer, "ERROR", err);
+    }
+
     private void handleChunk(Map<String, Object> payload) {
         String reqId = JsonCodec.getString(payload, "requestId", null);
         if (reqId == null) return;
@@ -736,7 +861,7 @@ public final class P2PNodeEngine {
                 fut.completeExceptionally(new IllegalArgumentException("Chunk SHA-256 verification failed"));
                 return;
             }
-            chain.putChunk(expectedHash, buf);
+            chain.putChunk(expectedHash, buf, modeStatus.fullStorageAllowed);
             fut.complete(buf);
         } catch (Exception e) {
             fut.completeExceptionally(e);
@@ -781,10 +906,21 @@ public final class P2PNodeEngine {
         if (rawName == null) return null;
         String norm = rawName.trim().toLowerCase();
         if (!ChainCore.isValidVirtualName(norm)) return null;
-        Map<String, Object> local = chain.resolveName(norm);
-        if (local != null) return local;
 
-        for (PeerConn p : getSortedFullPeers()) {
+        Map<String, Object> local = chain.resolveName(norm);
+        List<PeerConn> sorted = getSortedFullPeers();
+        long localHeight = chain.getHeaderHeight();
+        boolean peerAhead = !sorted.isEmpty() && sorted.get(0).remoteHeight > localHeight;
+        long verifiedAt = local != null ? JsonCodec.getLong(local, "verifiedAtMs", 0L) : 0L;
+        boolean localFresh = local != null && !peerAhead && (System.currentTimeMillis() - verifiedAt < 5_000L);
+
+        // If local cache is fresh and no peer has a newer block height, answer instantly from self!
+        if (localFresh) {
+            return local;
+        }
+
+        // Otherwise query peers ordered by highest synced height first, then lowest RTT (ping).
+        for (PeerConn p : sorted) {
             try {
                 String reqId = CryptoUtil.randomHex(8);
                 CompletableFuture<Map<String, Object>> fut = new CompletableFuture<>();
@@ -799,23 +935,54 @@ public final class P2PNodeEngine {
                     int blockIndex = JsonCodec.getInt(res, "blockIndex", -1);
                     int txIndex = JsonCodec.getInt(res, "txIndex", -1);
                     List<Object> proof = JsonCodec.getList(res, "merkleProof");
+
+                    // If peer has a newer block containing an UPDATE_NAME we haven't synced yet, pull headers first.
+                    if (blockIndex > chain.getHeaderHeight()) {
+                        requestSync(p);
+                        long waitEnd = System.currentTimeMillis() + 2_500L;
+                        while (System.currentTimeMillis() < waitEnd && blockIndex > chain.getHeaderHeight()) {
+                            Thread.sleep(100L);
+                        }
+                    }
+
                     if (chain.applyVerifiedNameProof(tx, blockIndex, txIndex, proof)) {
                         notifyPersist();
                         return chain.resolveName(norm);
                     }
-                } else {
+                    // If proof was rejected as older than our local record, keep the newer local record!
+                    Map<String, Object> refreshed = chain.resolveName(norm);
+                    if (refreshed != null) return refreshed;
+                } else if (local == null) {
                     return null;
                 }
             } catch (Exception ignored) {
             }
         }
-        return null;
+        // Offline / peers unavailable fallback: return latest verified local record instead of empty.
+        return chain.resolveName(norm);
     }
 
     public ResolvedContent fetchDomainContent(String rawName, String optionalKeyHex) {
         Map<String, Object> rec = resolveNameRecord(rawName);
         if (rec == null) return null;
 
+        try {
+            return fetchRecordContent(rawName, rec, optionalKeyHex, false);
+        } catch (IllegalStateException primaryErr) {
+            // If the newest contentHash isn't replicated on any reachable peer yet, fall back to last verified version.
+            Map<String, Object> prev = chain.resolvePreviousName(rawName);
+            if (prev != null) {
+                try {
+                    return fetchRecordContent(rawName, prev, optionalKeyHex, true);
+                } catch (Exception ignored) {
+                }
+            }
+            throw primaryErr;
+        }
+    }
+
+    private ResolvedContent fetchRecordContent(String rawName, Map<String, Object> rec,
+                                               String optionalKeyHex, boolean fallbackPrevious) {
         boolean isPublic = JsonCodec.getBoolean(rec, "isPublic", false);
         String keyHex = optionalKeyHex;
         if (keyHex == null || keyHex.isEmpty()) {
@@ -871,7 +1038,8 @@ public final class P2PNodeEngine {
                 isPublic,
                 contentType,
                 fileName,
-                plaintext
+                plaintext,
+                fallbackPrevious
         );
     }
 
@@ -891,7 +1059,7 @@ public final class P2PNodeEngine {
                 Map<String, Object> res = fut.get(6, TimeUnit.SECONDS);
                 Map<String, Object> manifest = JsonCodec.getMap(res, "manifest");
                 if (manifest != null) {
-                    chain.putManifest(contentHash, manifest);
+                    chain.putManifest(contentHash, manifest, modeStatus.fullStorageAllowed);
                     return manifest;
                 }
             } catch (Exception ignored) {
@@ -929,7 +1097,9 @@ public final class P2PNodeEngine {
                 list.add(p);
             }
         }
-        list.sort(Comparator.comparingDouble(p -> p.rttMs));
+        // Freshness first (highest synced chain height), then fastest ping (lowest RTT).
+        list.sort(Comparator.<PeerConn>comparingLong(p -> p.remoteHeight).reversed()
+                .thenComparingDouble(p -> p.rttMs));
         return list;
     }
 

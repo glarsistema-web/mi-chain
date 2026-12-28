@@ -46,10 +46,12 @@ public final class ChainCore {
     private final List<Map<String, Object>> fullChain = new ArrayList<>();
     private final Map<String, Map<String, Object>> mempool = new LinkedHashMap<>();
     private final Map<String, Map<String, Object>> names = new LinkedHashMap<>();
+    private final Map<String, Map<String, Object>> previousNames = new LinkedHashMap<>();
     private final Map<String, Double> balances = new HashMap<>();
     private final Map<String, Map<String, Object>> manifests = new LinkedHashMap<>();
     private final LinkedHashMap<String, CacheEntry> chunkCache = new LinkedHashMap<>(64, 0.75f, true);
     private int chunkCacheBytes = 0;
+    private volatile File storageDir = null;
 
     // Live mining telemetry (read by UI & portal)
     public volatile boolean currentlyHashing = false;
@@ -304,6 +306,46 @@ public final class ChainCore {
         return headers.get(index);
     }
 
+    public synchronized Map<String, Object> getFullBlock(int index) {
+        if (index < 0 || index >= fullChain.size()) return null;
+        return fullChain.get(index);
+    }
+
+    public synchronized List<Map<String, Object>> getHeadersSlice(int fromIndex, int limit) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        int start = Math.max(0, fromIndex);
+        int end = Math.min(headers.size(), start + Math.max(1, Math.min(limit, 500)));
+        for (int i = start; i < end; i++) {
+            out.add(headers.get(i));
+        }
+        return out;
+    }
+
+    public synchronized List<Map<String, Object>> getFullChainCopy() {
+        return new ArrayList<>(fullChain);
+    }
+
+    public synchronized Map<String, Object> resolvePreviousName(String rawName) {
+        if (rawName == null) return null;
+        return previousNames.get(rawName.trim().toLowerCase());
+    }
+
+    public synchronized boolean isChunkReferencedByManifest(String hash) {
+        if (!CryptoUtil.isHash64(hash)) return false;
+        for (Map<String, Object> m : manifests.values()) {
+            List<Object> chunks = JsonCodec.getList(m, "chunks");
+            if (chunks == null) continue;
+            for (Object item : chunks) {
+                if (item instanceof Map) {
+                    @SuppressWarnings("unchecked")
+                    String chHash = JsonCodec.getString((Map<String, Object>) item, "hash", "");
+                    if (hash.equals(chHash)) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     public synchronized Map<String, Object> getLatestHeader() {
         return headers.get(headers.size() - 1);
     }
@@ -482,6 +524,10 @@ public final class ChainCore {
                     } else {
                         rec.put("isPublic", false);
                     }
+                    Map<String, Object> prevRec = names.get(name.trim().toLowerCase());
+                    if (prevRec != null && !JsonCodec.getString(prevRec, "contentHash", "").equalsIgnoreCase(contentHash)) {
+                        previousNames.put(name.trim().toLowerCase(), prevRec);
+                    }
                     names.put(name.trim().toLowerCase(), rec);
                 }
             }
@@ -529,16 +575,34 @@ public final class ChainCore {
         if (!isValidVirtualName(name) || !CryptoUtil.isHash64(contentHash)) return false;
         String norm = name.trim().toLowerCase();
         Map<String, Object> existing = names.get(norm);
-        if (existing != null && JsonCodec.getLong(existing, "blockIndex", -1L) > blockIndex) {
-            return true;
+        long existingBlock = existing != null ? JsonCodec.getLong(existing, "blockIndex", -1L) : -1L;
+        long existingTs = existing != null ? JsonCodec.getLong(existing, "updatedAt", -1L) : -1L;
+        long incomingTs = JsonCodec.getLong(tx, "timestamp", 0L);
+        if (existing != null) {
+            // Anti-rollback: never replace a newer confirmed record with an older one.
+            if (existingBlock > blockIndex) {
+                return false;
+            }
+            if (existingBlock == blockIndex && existingTs > incomingTs) {
+                return false;
+            }
+        }
+        String txType = JsonCodec.getString(tx, "type", "");
+        if (existing != null && "REGISTER_NAME".equals(txType)) {
+            String existingOwner = JsonCodec.getString(existing, "owner", "");
+            String incomingOwner = JsonCodec.getString(tx, "from", "");
+            if (!existingOwner.isEmpty() && !existingOwner.equals(incomingOwner)) {
+                return false;
+            }
         }
         Map<String, Object> rec = JsonCodec.obj();
         rec.put("name", norm);
         rec.put("contentHash", contentHash.toLowerCase());
         rec.put("owner", JsonCodec.getString(tx, "from", ""));
         rec.put("blockIndex", (long) blockIndex);
-        rec.put("updatedAt", JsonCodec.getLong(tx, "timestamp", 0L));
+        rec.put("updatedAt", incomingTs);
         rec.put("txId", txId);
+        rec.put("verifiedAtMs", System.currentTimeMillis());
         Map<String, Object> data = JsonCodec.getMap(tx, "data");
         if (data != null) {
             rec.put("isPublic", JsonCodec.getBoolean(data, "isPublic", false));
@@ -550,6 +614,9 @@ public final class ChainCore {
             if (title != null) rec.put("title", title);
         } else {
             rec.put("isPublic", false);
+        }
+        if (existing != null && !JsonCodec.getString(existing, "contentHash", "").equalsIgnoreCase(contentHash)) {
+            previousNames.put(norm, existing);
         }
         names.put(norm, rec);
         return true;
@@ -672,6 +739,7 @@ public final class ChainCore {
     @SuppressWarnings("unchecked")
     public synchronized void loadFromDirectory(File dir) {
         if (dir == null || !dir.isDirectory()) return;
+        this.storageDir = dir;
         try {
             File chainFile = new File(dir, "chain.json");
             if (chainFile.isFile()) {
@@ -733,17 +801,50 @@ public final class ChainCore {
         }
     }
 
-    public synchronized void putManifest(String contentHash, Map<String, Object> manifest) {
-        if (CryptoUtil.isHash64(contentHash) && manifest != null) {
-            manifests.put(contentHash, manifest);
+    public synchronized void setStorageDirectory(File dir) {
+        this.storageDir = dir;
+    }
+
+    public synchronized void putManifest(String contentHash, Map<String, Object> manifest, boolean persistToDisk) {
+        if (!CryptoUtil.isHash64(contentHash) || manifest == null) return;
+        manifests.put(contentHash, manifest);
+        if (persistToDisk && storageDir != null) {
+            try {
+                File mDir = new File(storageDir, "manifests");
+                if (!mDir.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    mDir.mkdirs();
+                }
+                writeAtomic(new File(mDir, contentHash + ".json"), JsonCodec.stringify(manifest));
+            } catch (Exception ignored) {
+            }
         }
     }
 
-    public synchronized Map<String, Object> getManifest(String contentHash) {
-        return manifests.get(contentHash);
+    public synchronized void putManifest(String contentHash, Map<String, Object> manifest) {
+        putManifest(contentHash, manifest, false);
     }
 
-    public synchronized void putChunk(String hash, byte[] bytes) {
+    public synchronized Map<String, Object> getManifest(String contentHash) {
+        if (!CryptoUtil.isHash64(contentHash)) return null;
+        Map<String, Object> mem = manifests.get(contentHash);
+        if (mem != null) return mem;
+        if (storageDir != null) {
+            try {
+                File f = new File(new File(storageDir, "manifests"), contentHash + ".json");
+                if (f.isFile()) {
+                    String raw = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+                    Map<String, Object> parsed = JsonCodec.parseObject(raw);
+                    manifests.put(contentHash, parsed);
+                    return parsed;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
+    }
+
+    public synchronized void putChunk(String hash, byte[] bytes, boolean persistToDisk) {
         if (!CryptoUtil.isHash64(hash) || bytes == null) return;
         if (!CryptoUtil.sha256Hex(bytes).equals(hash)) {
             throw new IllegalArgumentException("Chunk SHA-256 mismatch");
@@ -761,12 +862,51 @@ public final class ChainCore {
             chunkCache.put(hash, new CacheEntry(bytes, now));
             chunkCacheBytes += bytes.length;
         }
+        if (persistToDisk && storageDir != null && isChunkReferencedByManifest(hash)) {
+            try {
+                File cDir = new File(storageDir, "chunks");
+                if (!cDir.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    cDir.mkdirs();
+                }
+                File target = new File(cDir, hash);
+                File tmp = new File(cDir, hash + ".tmp");
+                try (FileOutputStream out = new FileOutputStream(tmp)) {
+                    out.write(bytes);
+                }
+                try {
+                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (Exception fallback) {
+                    Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    public synchronized void putChunk(String hash, byte[] bytes) {
+        putChunk(hash, bytes, false);
     }
 
     public synchronized byte[] getChunk(String hash) {
+        if (!CryptoUtil.isHash64(hash)) return null;
         evictExpiredChunks(System.currentTimeMillis());
         CacheEntry entry = chunkCache.get(hash);
-        return entry != null ? entry.data : null;
+        if (entry != null) return entry.data;
+        if (storageDir != null) {
+            try {
+                File f = new File(new File(storageDir, "chunks"), hash);
+                if (f.isFile()) {
+                    byte[] raw = Files.readAllBytes(f.toPath());
+                    if (CryptoUtil.sha256Hex(raw).equals(hash)) {
+                        putChunk(hash, raw, false);
+                        return raw;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return null;
     }
 
     private void evictExpiredChunks(long now) {
