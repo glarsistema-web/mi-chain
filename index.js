@@ -1,5 +1,6 @@
 'use strict';
 
+const EventEmitter = require('events');
 const http = require('http');
 const fs = require('fs');
 const os = require('os');
@@ -24,7 +25,11 @@ const {
   roundCoins,
   isValidVirtualName,
 } = require('./blockchain');
-const { P2PNode } = require('./p2p');
+const {
+  P2PNode,
+  isAuthorizedPeerEndpoint,
+  isPrivateOrLocalHost,
+} = require('./p2p');
 const { TunnelRelayServer, TunnelClient } = require('./tunnel');
 const { ChainDnsServer } = require('./dns');
 
@@ -35,6 +40,14 @@ const MIN_MINE_INTERVAL_MS = 100;
 const DEFAULT_RECONNECT_INTERVAL_MS = 10000;
 const MIN_RECONNECT_INTERVAL_MS = 500;
 const MAX_RECONNECT_BACKOFF_MS = 60000;
+const MAX_JOIN_TOKEN_LENGTH = 4096;
+const DEFAULT_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+const DEFAULT_CACHE_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_CACHE_MAX_ENTRIES = 512;
+
+const VALID_PROFILES = Object.freeze(new Set(['pc', 'mobile']));
+const VALID_HYBRID_MODES = Object.freeze(new Set(['auto', 'light', 'full']));
+const VALID_NETWORK_TYPES = Object.freeze(new Set(['wifi', 'cellular', 'ethernet', 'offline', 'unknown']));
 
 const POSITIONAL_MODES = Object.freeze({
   privada: 'privada',
@@ -157,6 +170,250 @@ function parseInteger(value, defaultValue, name) {
   return n;
 }
 
+function normalizeProfile(value, defaultValue = 'pc') {
+  if (value === undefined || value === null || value === '') return defaultValue;
+  const norm = String(value).trim().toLowerCase();
+  if (!VALID_PROFILES.has(norm)) {
+    throw new Error(`Invalid profile: expected 'pc' or 'mobile', got '${value}'`);
+  }
+  return norm;
+}
+
+function normalizeHybridMode(value, defaultValue = 'auto') {
+  if (value === undefined || value === null || value === '') return defaultValue;
+  const norm = String(value).trim().toLowerCase();
+  if (!VALID_HYBRID_MODES.has(norm)) {
+    throw new Error(`Invalid hybrid mode: expected 'auto', 'light', or 'full', got '${value}'`);
+  }
+  return norm;
+}
+
+function normalizeNetworkType(value, defaultValue = 'unknown') {
+  if (value === undefined || value === null || value === '') return defaultValue;
+  const norm = String(value).trim().toLowerCase();
+  if (!VALID_NETWORK_TYPES.has(norm)) {
+    throw new Error(
+      `Invalid network type: expected one of wifi, cellular, ethernet, offline, unknown (got '${value}')`
+    );
+  }
+  return norm;
+}
+
+function resolveEffectiveMode({
+  profile = 'pc',
+  configuredMode = 'auto',
+  charging,
+  networkType,
+} = {}) {
+  const normProfile = normalizeProfile(profile, 'pc');
+  const normConfigured = normalizeHybridMode(configuredMode, 'auto');
+  const defaultCharging = normProfile === 'pc';
+  const normCharging = charging === undefined || charging === null ? defaultCharging : Boolean(charging);
+  const defaultNetwork = normProfile === 'pc' ? 'ethernet' : 'cellular';
+  const normNetwork = normalizeNetworkType(networkType, defaultNetwork);
+
+  if (normConfigured === 'light') {
+    return {
+      profile: normProfile,
+      configuredMode: normConfigured,
+      charging: normCharging,
+      networkType: normNetwork,
+      effectiveMode: 'light',
+      miningAllowed: false,
+      relayAllowed: false,
+      fullStorageAllowed: false,
+      reason: 'CONFIGURED_LIGHT',
+    };
+  }
+
+  if (normProfile === 'pc') {
+    return {
+      profile: normProfile,
+      configuredMode: normConfigured,
+      charging: normCharging,
+      networkType: normNetwork,
+      effectiveMode: 'full',
+      miningAllowed: true,
+      relayAllowed: true,
+      fullStorageAllowed: true,
+      reason: 'PC_CONTINUOUS_FULL',
+    };
+  }
+
+  // Mobile profile: Full/Miner/Relay enabled ONLY IF charging === true && networkType === 'wifi'
+  if (normCharging === true && normNetwork === 'wifi') {
+    return {
+      profile: normProfile,
+      configuredMode: normConfigured,
+      charging: normCharging,
+      networkType: normNetwork,
+      effectiveMode: 'full',
+      miningAllowed: true,
+      relayAllowed: true,
+      fullStorageAllowed: true,
+      reason: 'MOBILE_CHARGING_AND_WIFI',
+    };
+  }
+
+  return {
+    profile: normProfile,
+    configuredMode: normConfigured,
+    charging: normCharging,
+    networkType: normNetwork,
+    effectiveMode: 'light',
+    miningAllowed: false,
+    relayAllowed: false,
+    fullStorageAllowed: false,
+    reason: 'MOBILE_REQUIRES_CHARGING_AND_WIFI',
+  };
+}
+
+function parseJsonSafeNoProto(jsonStr) {
+  return JSON.parse(jsonStr, (key, value) => {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') {
+      throw new Error(`Forbidden prototype-pollution key '${key}' in JSON payload`);
+    }
+    return value;
+  });
+}
+
+function parseJoinTarget(rawTarget, { localMode = false } = {}) {
+  if (typeof rawTarget !== 'string') {
+    throw new Error('Join target must be a string');
+  }
+  const trimmed = rawTarget.trim();
+  if (!trimmed) {
+    throw new Error('Join target must not be empty');
+  }
+  if (trimmed.length > MAX_JOIN_TOKEN_LENGTH) {
+    throw new Error(`Join target exceeds maximum length (${MAX_JOIN_TOKEN_LENGTH} chars)`);
+  }
+  if (/[\x00-\x1f\x7f\s]/.test(trimmed)) {
+    throw new Error('Join target contains invalid whitespace or control characters');
+  }
+
+  if (trimmed.toLowerCase().startsWith('chain://')) {
+    const encoded = trimmed.slice('chain://'.length);
+    if (!encoded || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(encoded)) {
+      throw new Error('Invalid chain:// join token encoding');
+    }
+    const base64 = encoded.replace(/-/g, '+').replace(/_/g, '/');
+    const padLen = (4 - (base64.length % 4)) % 4;
+    const padded = base64 + '='.repeat(padLen);
+    const jsonStr = Buffer.from(padded, 'base64').toString('utf8');
+    let parsed;
+    try {
+      parsed = parseJsonSafeNoProto(jsonStr);
+    } catch (err) {
+      throw new Error(`Invalid chain:// join token JSON: ${err.message}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('chain:// join token payload must be a plain JSON object');
+    }
+
+    const rawPeers = [];
+    if (typeof parsed.endpoint === 'string' && parsed.endpoint.trim()) {
+      rawPeers.push(parsed.endpoint.trim());
+    }
+    if (Array.isArray(parsed.peers)) {
+      for (const p of parsed.peers) {
+        if (typeof p !== 'string' || !p.trim()) {
+          throw new Error('chain:// join token peers entries must be non-empty strings');
+        }
+        rawPeers.push(p.trim());
+      }
+    }
+    if (Array.isArray(parsed.bootstrap)) {
+      for (const p of parsed.bootstrap) {
+        if (typeof p !== 'string' || !p.trim()) {
+          throw new Error('chain:// join token bootstrap entries must be non-empty strings');
+        }
+        rawPeers.push(p.trim());
+      }
+    }
+
+    if (rawPeers.length === 0) {
+      throw new Error('chain:// join token must contain at least one peer endpoint');
+    }
+
+    const validatedPeers = [];
+    const seen = new Set();
+    for (const ep of rawPeers) {
+      if (!isAuthorizedPeerEndpoint(ep, { localMode })) {
+        throw new Error(`Unauthorized or invalid peer endpoint in join token: ${ep}`);
+      }
+      if (!seen.has(ep)) {
+        seen.add(ep);
+        validatedPeers.push(ep);
+      }
+    }
+
+    let networkId = null;
+    if (parsed.networkId !== undefined && parsed.networkId !== null) {
+      if (typeof parsed.networkId !== 'string' || !/^[a-zA-Z0-9._-]{1,64}$/.test(parsed.networkId.trim())) {
+        throw new Error('Invalid networkId in chain:// join token');
+      }
+      networkId = parsed.networkId.trim();
+    }
+
+    let relayNodeId = null;
+    if (parsed.relayNodeId !== undefined && parsed.relayNodeId !== null) {
+      if (typeof parsed.relayNodeId !== 'string' || !/^node-[a-f0-9]{16}$/.test(parsed.relayNodeId.trim())) {
+        throw new Error('Invalid relayNodeId in chain:// join token');
+      }
+      relayNodeId = parsed.relayNodeId.trim();
+    }
+
+    return {
+      peers: validatedPeers,
+      networkId,
+      relayNodeId,
+    };
+  }
+
+  if (!isAuthorizedPeerEndpoint(trimmed, { localMode })) {
+    throw new Error(`Unauthorized or invalid peer endpoint: ${trimmed}`);
+  }
+  return {
+    peers: [trimmed],
+    networkId: null,
+    relayNodeId: null,
+  };
+}
+
+function buildJoinToken({ peers = [], endpoint = null, networkId = null, relayNodeId = null } = {}) {
+  const list = [];
+  const seen = new Set();
+  const candidates = [];
+  if (typeof endpoint === 'string' && endpoint.trim()) candidates.push(endpoint.trim());
+  if (Array.isArray(peers)) {
+    for (const p of peers) {
+      if (typeof p === 'string' && p.trim()) candidates.push(p.trim());
+    }
+  }
+  for (const ep of candidates) {
+    if (!seen.has(ep)) {
+      seen.add(ep);
+      list.push(ep);
+    }
+  }
+  if (list.length === 0) {
+    return null;
+  }
+  const payload = { v: 1, peers: list };
+  if (networkId && typeof networkId === 'string') {
+    payload.networkId = networkId.trim();
+  }
+  if (relayNodeId && typeof relayNodeId === 'string') {
+    payload.relayNodeId = relayNodeId.trim();
+  }
+  const token = `chain://${Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url')}`;
+  if (token.length > MAX_JOIN_TOKEN_LENGTH) {
+    throw new Error(`Generated join token exceeds max length (${MAX_JOIN_TOKEN_LENGTH})`);
+  }
+  return token;
+}
+
 function buildConfig(argv = process.argv.slice(2), env = process.env) {
   const { flags, positional } = parseArgs(argv);
   const pick = (flagName, envName) => (flags[flagName] !== undefined ? flags[flagName] : env[envName]);
@@ -177,11 +434,39 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
     throw new Error(`Control API/viewer host must be strictly 127.0.0.1 (got "${apiHost}")`);
   }
 
+  const localMode = parseBoolean(pick('local', 'LOCAL_MODE'), false);
+
   const peersRaw = String(pick('peers', 'PEERS') || '');
-  const peers = peersRaw
-    .split(',')
-    .map((p) => p.trim())
-    .filter(Boolean);
+  const bootstrapRaw = String(
+    flags.bootstrap !== undefined
+      ? flags.bootstrap
+      : (env.CHAIN_BOOTSTRAP !== undefined ? env.CHAIN_BOOTSTRAP : (env.BOOTSTRAP || ''))
+  );
+  const joinRaw = pick('join', 'CHAIN_JOIN');
+
+  const peers = [];
+  const seenPeers = new Set();
+  const addPeer = (p) => {
+    const trimmed = String(p || '').trim();
+    if (trimmed && !seenPeers.has(trimmed)) {
+      seenPeers.add(trimmed);
+      peers.push(trimmed);
+    }
+  };
+  for (const p of peersRaw.split(',')) addPeer(p);
+  for (const p of bootstrapRaw.split(',')) addPeer(p);
+
+  const networkIdRaw = pick('network-id', 'NETWORK_ID');
+  let networkId = String(networkIdRaw || 'local-ipv4-testnet');
+
+  if (joinRaw !== undefined && joinRaw !== null && String(joinRaw).trim() !== '') {
+    const joined = parseJoinTarget(String(joinRaw), { localMode });
+    for (const p of joined.peers) addPeer(p);
+    if ((networkIdRaw === undefined || networkIdRaw === '') && joined.networkId) {
+      networkId = joined.networkId;
+    }
+  }
+
   const dataDirRaw = pick('data-dir', 'DATA_DIR');
   const dataDir = dataDirRaw ? path.resolve(dataDirRaw) : path.resolve(process.cwd(), 'data', `node-${port}`);
   const difficulty = parseInteger(pick('difficulty', 'DIFFICULTY'), DEFAULT_DIFFICULTY, 'difficulty');
@@ -193,9 +478,40 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
     parseInteger(blockIntervalRaw, DEFAULT_BLOCK_INTERVAL_MS, 'block-interval-ms')
   );
   const mode = String(flags.mode !== undefined ? flags.mode : (posMode || env.MODE || 'node')).toLowerCase();
-  const networkId = String(pick('network-id', 'NETWORK_ID') || 'local-ipv4-testnet');
 
-  const localMode = parseBoolean(pick('local', 'LOCAL_MODE'), false);
+  const profile = normalizeProfile(pick('profile', 'CHAIN_PROFILE'), 'pc');
+  const hybridMode = normalizeHybridMode(pick('hybrid-mode', 'CHAIN_HYBRID_MODE'), 'auto');
+  const chargingRaw = pick('charging', 'CHAIN_CHARGING');
+  const charging = chargingRaw !== undefined && chargingRaw !== ''
+    ? parseBoolean(chargingRaw, profile === 'pc')
+    : (profile === 'pc');
+  const networkType = normalizeNetworkType(
+    pick('network', 'CHAIN_NETWORK'),
+    profile === 'pc' ? 'ethernet' : 'cellular'
+  );
+
+  let relayCapable = null;
+  if (flags['no-relay'] !== undefined) {
+    relayCapable = false;
+  } else if (flags.relay !== undefined) {
+    relayCapable = parseBoolean(flags.relay, true);
+  } else if (env.CHAIN_RELAY !== undefined && env.CHAIN_RELAY !== '') {
+    relayCapable = parseBoolean(env.CHAIN_RELAY, null);
+  }
+
+  const cacheMaxBytes = Math.max(
+    1024,
+    parseInteger(pick('cache-max-bytes', 'CHAIN_CACHE_MAX_BYTES'), DEFAULT_CACHE_MAX_BYTES, 'cache-max-bytes')
+  );
+  const cacheTtlMs = Math.max(
+    1000,
+    parseInteger(pick('cache-ttl-ms', 'CHAIN_CACHE_TTL_MS'), DEFAULT_CACHE_TTL_MS, 'cache-ttl-ms')
+  );
+  const cacheMaxEntries = Math.max(
+    1,
+    parseInteger(pick('cache-max-entries', 'CHAIN_CACHE_MAX_ENTRIES'), DEFAULT_CACHE_MAX_ENTRIES, 'cache-max-entries')
+  );
+
   const regionRaw = pick('region', 'REGION');
   const region = regionRaw ? String(regionRaw).trim() : null;
   const latencyMs = parseInteger(pick('latency-ms', 'LATENCY_MS'), 0, 'latency-ms');
@@ -250,7 +566,23 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
   const tlsKeyPath = pick('tls-key', 'TLS_KEY') ? path.resolve(String(pick('tls-key', 'TLS_KEY'))) : null;
   const tlsCertPath = pick('tls-cert', 'TLS_CERT') ? path.resolve(String(pick('tls-cert', 'TLS_CERT'))) : null;
 
-  const dnsPort = parseInteger(pick('dns-port', 'DNS_PORT'), 5353, 'dns-port');
+  const dnsPortRaw = pick('dns-port', 'DNS_PORT');
+  const dnsPortExplicit = dnsPortRaw !== undefined && dnsPortRaw !== '';
+  const defaultDnsPort = mode === 'dns' ? 5353 : 0;
+  const dnsPort = dnsPortExplicit
+    ? parseInteger(dnsPortRaw, defaultDnsPort, 'dns-port')
+    : defaultDnsPort;
+  const noDnsFlag = flags['no-dns'] !== undefined ? parseBoolean(flags['no-dns'], true) : false;
+  const enableDnsRaw = flags['enable-dns'] !== undefined ? flags['enable-dns'] : env.CHAIN_ENABLE_DNS;
+  let dnsEnabled = null;
+  if (noDnsFlag) {
+    dnsEnabled = false;
+  } else if (enableDnsRaw !== undefined && enableDnsRaw !== '') {
+    dnsEnabled = parseBoolean(enableDnsRaw, false);
+  } else if (dnsPortExplicit && mode === 'node') {
+    dnsEnabled = true;
+  }
+
   const dnsHost = String(pick('dns-host', 'DNS_HOST') || '127.0.0.1').trim();
   const gatewayIp = String(pick('gateway-ip', 'GATEWAY_IP') || '127.0.0.1').trim();
   const upstreamDnsRaw = pick('upstream-dns', 'UPSTREAM_DNS');
@@ -299,6 +631,8 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
     tlsKeyPath,
     tlsCertPath,
     dnsPort,
+    dnsPortExplicit,
+    dnsEnabled,
     dnsHost,
     gatewayIp,
     upstreamDns,
@@ -310,6 +644,14 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
     maxBlockSize,
     blockIntervalMs,
     mode,
+    profile,
+    hybridMode,
+    charging,
+    networkType,
+    relayCapable,
+    cacheMaxBytes,
+    cacheTtlMs,
+    cacheMaxEntries,
     networkId,
     localMode,
     region,
@@ -420,6 +762,40 @@ function saveBlockchain(dataDir, blockchain) {
   return chainPath;
 }
 
+function loadHeaders(dataDir, blockchain, logger = console) {
+  if (!dataDir || !blockchain || typeof blockchain.loadHeadersJSON !== 'function') {
+    return { loaded: false, reason: 'No blockchain/dataDir', length: 0 };
+  }
+  const realDir = ensureSafeDataDir(dataDir);
+  const headersPath = path.join(realDir, 'headers.json');
+  assertNoSymlinkPath(headersPath, realDir);
+  if (!fs.existsSync(headersPath)) {
+    return { loaded: false, reason: 'headers.json not found', length: blockchain.getHeaderHeight() + 1 };
+  }
+  try {
+    assertNoSymlinkPath(headersPath, realDir);
+    const raw = fs.readFileSync(headersPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return blockchain.loadHeadersJSON(parsed, { validate: true });
+  } catch (err) {
+    if (logger && typeof logger.warn === 'function') {
+      logger.warn(`[HEADERS] headers.json invalido o incompatible (${err.message}); ignorado.`);
+    }
+    return { loaded: false, reason: err.message, length: blockchain.getHeaderHeight() + 1 };
+  }
+}
+
+function saveHeaders(dataDir, blockchain) {
+  if (!dataDir || !blockchain || typeof blockchain.exportHeadersJSON !== 'function') {
+    return null;
+  }
+  const realDir = ensureSafeDataDir(dataDir);
+  const headersPath = path.join(realDir, 'headers.json');
+  assertNoSymlinkPath(headersPath, realDir);
+  fs.writeFileSync(headersPath, JSON.stringify(blockchain.exportHeadersJSON()), 'utf8');
+  return headersPath;
+}
+
 function loadProfileKeys(dataDir) {
   const realDir = ensureSafeDataDir(dataDir);
   const keysPath = path.join(realDir, 'profile-keys.json');
@@ -473,35 +849,84 @@ function findTxById(blockchain, txId) {
 }
 
 function enrichNameRecord(blockchain, record) {
-  const tx = findTxById(blockchain, record.txId);
-  const data = tx && tx.data && typeof tx.data === 'object' ? tx.data : {};
-  const publicReadKey = typeof data.publicReadKey === 'string' && HASH64_RE.test(data.publicReadKey.toLowerCase())
-    ? data.publicReadKey.toLowerCase()
+  if (!record || !record.name) return null;
+  const resolved = typeof blockchain.resolveNameRecord === 'function'
+    ? blockchain.resolveNameRecord(record.name)
     : null;
-  const isPublic = Boolean(data.isPublic && publicReadKey);
-  const title = sanitizeTitle(data.title || null);
-  const fileName = typeof data.fileName === 'string' ? sanitizeFileName(data.fileName) : null;
+  const base = resolved || record;
+  const tx = (!base.publicReadKey && !base.fileName) ? findTxById(blockchain, base.txId) : null;
+  const data = tx && tx.data && typeof tx.data === 'object' ? tx.data : {};
+  const rawPubKey = base.publicReadKey || data.publicReadKey;
+  const publicReadKey = typeof rawPubKey === 'string' && HASH64_RE.test(rawPubKey.toLowerCase())
+    ? rawPubKey.toLowerCase()
+    : null;
+  const isPublic = Boolean((base.isPublic !== undefined ? base.isPublic : data.isPublic) && publicReadKey);
+  const title = sanitizeTitle(base.title !== undefined && base.title !== null ? base.title : (data.title || null));
+  const rawFileName = base.fileName !== undefined && base.fileName !== null ? base.fileName : data.fileName;
+  const fileName = typeof rawFileName === 'string' ? sanitizeFileName(rawFileName) : null;
   return {
-    name: record.name,
-    contentHash: record.contentHash,
-    owner: record.owner,
-    updatedAt: record.updatedAt,
-    blockIndex: record.blockIndex,
-    txId: record.txId,
+    name: base.name,
+    contentHash: base.contentHash,
+    owner: base.owner,
+    updatedAt: base.updatedAt,
+    blockIndex: base.blockIndex,
+    txId: base.txId,
     isPublic,
+    publicReadKey,
     title,
     fileName,
-    viewerUrl: isPublic ? `/ver/${record.name}` : null,
+    viewerUrl: isPublic ? `/ver/${base.name}` : null,
   };
 }
 
 function getEnrichedNameRegistry(blockchain) {
   const raw = blockchain.getNameRegistry();
+  const domainNames = new Set(Object.keys(raw));
+  if (blockchain.verifiedNameCache && typeof blockchain.verifiedNameCache.keys === 'function') {
+    for (const domain of blockchain.verifiedNameCache.keys()) {
+      domainNames.add(domain);
+    }
+  }
   const out = {};
-  for (const [domain, rec] of Object.entries(raw)) {
-    out[domain] = enrichNameRecord(blockchain, rec);
+  for (const domain of Array.from(domainNames).sort()) {
+    const resolved = typeof blockchain.resolveNameRecord === 'function'
+      ? blockchain.resolveNameRecord(domain)
+      : raw[domain];
+    if (resolved) {
+      out[domain] = enrichNameRecord(blockchain, resolved);
+    }
   }
   return out;
+}
+
+async function resolveDomainForServing(name, { blockchain, p2p, hybridModeController = null } = {}) {
+  if (typeof name !== 'string') return null;
+  const norm = name.trim().toLowerCase();
+  if (!isValidVirtualName(norm)) return null;
+
+  let record = typeof blockchain.resolveNameRecord === 'function'
+    ? blockchain.resolveNameRecord(norm)
+    : blockchain.resolveName(norm);
+
+  const effectiveMode = hybridModeController
+    ? hybridModeController.getStatus().effectiveMode
+    : (p2p && p2p.operationMode) || 'full';
+
+  if (!record && effectiveMode === 'light' && p2p && typeof p2p.resolveName === 'function') {
+    try {
+      const remoteRec = await p2p.resolveName(norm);
+      if (remoteRec) {
+        record = (typeof blockchain.resolveNameRecord === 'function'
+          ? blockchain.resolveNameRecord(norm)
+          : null) || remoteRec;
+      }
+    } catch (_err) {
+      // Fall through to null
+    }
+  }
+
+  if (!record) return null;
+  return enrichNameRecord(blockchain, record);
 }
 
 function getNextNonce(blockchain, address) {
@@ -718,8 +1143,15 @@ function broadcastStoredContent(p2p, storage, contentHash, manifest) {
   }
 }
 
-function renderPortalHtml({ wallet, blockchain, p2p, miningController, apiPort }) {
+function renderPortalHtml({ wallet, blockchain, p2p, miningController, hybridModeController = null, apiPort }) {
   const mining = miningController ? miningController.getStatus() : null;
+  const modeStatus = hybridModeController
+    ? hybridModeController.getStatus()
+    : {
+        profile: (p2p && p2p.profile) || 'pc',
+        effectiveMode: (p2p && p2p.operationMode) || 'full',
+        reason: 'DEFAULT',
+      };
   const peers = p2p.getPeers();
   const registry = getEnrichedNameRegistry(blockchain);
   const domains = Object.values(registry);
@@ -728,9 +1160,14 @@ function renderPortalHtml({ wallet, blockchain, p2p, miningController, apiPort }
   const rewardStr = formatCoins(blockchain.miningReward);
   const intervalStr = formatIntervalMinutes(blockchain.minBlockIntervalMs);
   const validStr = blockchain.isChainValid() ? 'Valida' : 'Invalida';
-  const miningStr = mining && mining.active
-    ? (mining.miningNow ? 'Minando' : `Activa (esperando ${formatDurationMs(nextMs)})`)
-    : 'Detenida';
+  const headerHeight = typeof blockchain.getHeaderHeight === 'function'
+    ? blockchain.getHeaderHeight()
+    : blockchain.getLatestBlock().index;
+  const miningStr = modeStatus.effectiveMode === 'light'
+    ? 'Deshabilitada (Modo Ligero)'
+    : (mining && mining.active
+      ? (mining.miningNow ? 'Minando' : `Activa (esperando ${formatDurationMs(nextMs)})`)
+      : 'Detenida');
 
   const peersRows = peers.length === 0
     ? '<tr><td colspan="3" class="muted">Sin peers conectados todavia</td></tr>'
@@ -799,11 +1236,11 @@ function renderPortalHtml({ wallet, blockchain, p2p, miningController, apiPort }
 <body>
 <div class="wrap">
   <h1>Mi-Chain &middot; Directorio Local</h1>
-  <p class="lead">Red P2P cifrada sin IPs expuestas &middot; Visor aislado sin JavaScript (actualizacion cada 15s) &middot; Puerto local ${escapeHtml(apiPort)}</p>
+  <p class="lead">Red P2P cifrada sin IPs expuestas &middot; Perfil ${escapeHtml(modeStatus.profile)} (${escapeHtml(modeStatus.effectiveMode)}) &middot; Visor aislado sin JavaScript (actualizacion cada 15s) &middot; Puerto local ${escapeHtml(apiPort)}</p>
 
   <div class="grid">
     <div class="card"><div class="k">Saldo</div><div class="v">${escapeHtml(balanceStr)} tokens</div><div class="sub">${escapeHtml(rewardStr)} tokens/bloque</div></div>
-    <div class="card"><div class="k">Cadena</div><div class="v">Bloque #${escapeHtml(blockchain.getLatestBlock().index)}</div><div class="sub">${escapeHtml(validStr)} &middot; pendientes: ${escapeHtml(blockchain.pendingTransactions.length)}</div></div>
+    <div class="card"><div class="k">Cadena</div><div class="v">Bloque #${escapeHtml(blockchain.getLatestBlock().index)}</div><div class="sub">Cabeceras: #${escapeHtml(headerHeight)} &middot; ${escapeHtml(validStr)} &middot; pendientes: ${escapeHtml(blockchain.pendingTransactions.length)}</div></div>
     <div class="card"><div class="k">Cadencia</div><div class="v">${escapeHtml(intervalStr)}</div><div class="sub">Proximo bloque: ${escapeHtml(formatDurationMs(nextMs))}</div></div>
     <div class="card"><div class="k">Mineria</div><div class="v">${escapeHtml(miningStr)}</div><div class="sub">Region: ${escapeHtml(p2p.region || '-')}</div></div>
   </div>
@@ -847,7 +1284,9 @@ function renderPortalHtml({ wallet, blockchain, p2p, miningController, apiPort }
 function createMiningController({ config, wallet, blockchain, p2p, saveChain, logger = console }) {
   let shuttingDown = false;
   let sleepTimer = null;
+  let sleepResolve = null;
   let loopPromise = null;
+  let runGeneration = 0;
 
   const state = {
     active: false,
@@ -889,36 +1328,45 @@ function createMiningController({ config, wallet, blockchain, p2p, saveChain, lo
       clearTimeout(sleepTimer);
       sleepTimer = null;
     }
+    if (sleepResolve) {
+      const resolveFn = sleepResolve;
+      sleepResolve = null;
+      resolveFn();
+    }
   }
 
-  function sleepChunk(ms) {
+  function sleepChunk(ms, gen = runGeneration) {
     return new Promise((resolve) => {
-      if (!state.active || shuttingDown || ms <= 0) {
+      if (!state.active || shuttingDown || runGeneration !== gen || ms <= 0) {
         resolve();
         return;
       }
+      clearSleep();
+      sleepResolve = resolve;
       sleepTimer = setTimeout(() => {
         sleepTimer = null;
-        resolve();
+        const resolveFn = sleepResolve;
+        sleepResolve = null;
+        if (resolveFn) resolveFn();
       }, ms);
       sleepTimer.unref();
     });
   }
 
-  async function sleepInterruptible(totalMs) {
+  async function sleepInterruptible(totalMs, gen = runGeneration) {
     let remaining = Math.max(0, totalMs);
-    while (remaining > 0 && state.active && !shuttingDown) {
+    while (remaining > 0 && state.active && !shuttingDown && runGeneration === gen) {
       const slice = Math.min(1000, remaining);
-      await sleepChunk(slice);
+      await sleepChunk(slice, gen);
       remaining -= slice;
     }
   }
 
-  async function runLoop() {
-    while (state.active && !shuttingDown) {
+  async function runLoop(gen) {
+    while (state.active && !shuttingDown && runGeneration === gen) {
       const waitMs = blockchain.getMsUntilNextBlock();
       if (waitMs > 0) {
-        await sleepInterruptible(Math.min(waitMs, 1000));
+        await sleepInterruptible(Math.min(waitMs, 1000), gen);
         continue;
       }
 
@@ -926,20 +1374,20 @@ function createMiningController({ config, wallet, blockchain, p2p, saveChain, lo
       try {
         const res = await blockchain.minePendingTransactionsAsync(wallet.address, {
           yieldEvery: 2000,
-          shouldStop: () => !state.active || shuttingDown,
+          shouldStop: () => !state.active || shuttingDown || runGeneration !== gen,
         });
         state.miningNow = false;
         state.totalHashes += res.hashesTried || 0;
 
-        if (res.cancelled || !state.active || shuttingDown) {
+        if (res.cancelled || !state.active || shuttingDown || runGeneration !== gen) {
           break;
         }
         if (res.tooSoon) {
-          await sleepInterruptible(Math.min(res.nextBlockInMs || 1000, 1000));
+          await sleepInterruptible(Math.min(res.nextBlockInMs || 1000, 1000), gen);
           continue;
         }
         if (res.staleTip) {
-          await sleepChunk(50);
+          await sleepChunk(50, gen);
           continue;
         }
         if (res.mined && res.block) {
@@ -974,9 +1422,9 @@ function createMiningController({ config, wallet, blockchain, p2p, saveChain, lo
         }
       }
 
-      if (state.active && !shuttingDown) {
+      if (state.active && !shuttingDown && runGeneration === gen) {
         const cadenceWait = blockchain.getMsUntilNextBlock();
-        await sleepInterruptible(Math.max(state.intervalMs, cadenceWait));
+        await sleepInterruptible(Math.max(state.intervalMs, cadenceWait), gen);
       }
     }
     state.miningNow = false;
@@ -999,15 +1447,33 @@ function createMiningController({ config, wallet, blockchain, p2p, saveChain, lo
       state.active = true;
       state.startedAt = Date.now();
       state.lastError = null;
-      loopPromise = runLoop().finally(() => {
-        loopPromise = null;
+      runGeneration += 1;
+      const gen = runGeneration;
+      const prevLoop = loopPromise;
+      const nextLoop = (async () => {
+        if (prevLoop) {
+          try {
+            await prevLoop;
+          } catch (_err) {
+            // Ignore previous generation failure
+          }
+        }
+        if (state.active && !shuttingDown && runGeneration === gen) {
+          await runLoop(gen);
+        }
+      })().finally(() => {
+        if (loopPromise === nextLoop) {
+          loopPromise = null;
+        }
       });
+      loopPromise = nextLoop;
     }
     return getStatus();
   }
 
   function stop() {
     state.active = false;
+    runGeneration += 1;
     clearSleep();
     return getStatus();
   }
@@ -1015,6 +1481,7 @@ function createMiningController({ config, wallet, blockchain, p2p, saveChain, lo
   async function shutdown() {
     shuttingDown = true;
     state.active = false;
+    runGeneration += 1;
     clearSleep();
     if (loopPromise) {
       await Promise.race([
@@ -1157,10 +1624,255 @@ function renderFederatedPortalHtml({ blockchain, p2p, gatewayDomain }) {
 </html>`;
 }
 
-function createGatewayServer({ config, storage, blockchain, p2p }) {
+function createHybridModeController({
+  config = {},
+  storage,
+  p2p,
+  blockchain,
+  miningController = null,
+  saveHeaders: persistHeaders = null,
+  logger = console,
+} = {}) {
+  const emitter = new EventEmitter();
+  const state = {
+    profile: normalizeProfile(config.profile, 'pc'),
+    configuredMode: normalizeHybridMode(config.hybridMode, 'auto'),
+    charging: config.charging !== undefined ? Boolean(config.charging) : normalizeProfile(config.profile, 'pc') === 'pc',
+    networkType: normalizeNetworkType(
+      config.networkType,
+      normalizeProfile(config.profile, 'pc') === 'pc' ? 'ethernet' : 'cellular'
+    ),
+  };
+
+  let resolved = resolveEffectiveMode(state);
+  if (storage && typeof storage.setMode === 'function') {
+    storage.setMode(resolved.effectiveMode);
+  }
+  if (p2p && typeof p2p.setOperationMode === 'function' && p2p.operationMode !== resolved.effectiveMode) {
+    p2p.setOperationMode(resolved.effectiveMode);
+  }
+
+  function getStatus() {
+    return {
+      profile: resolved.profile,
+      configuredMode: resolved.configuredMode,
+      effectiveMode: resolved.effectiveMode,
+      miningAllowed: resolved.miningAllowed,
+      relayAllowed: resolved.relayAllowed,
+      fullStorageAllowed: resolved.fullStorageAllowed,
+      charging: resolved.charging,
+      networkType: resolved.networkType,
+      powerState: { charging: resolved.charging },
+      networkState: { networkType: resolved.networkType },
+      reason: resolved.reason,
+    };
+  }
+
+  function _reconcile(nextInput = {}) {
+    const previous = resolved;
+    if (nextInput.profile !== undefined) {
+      state.profile = normalizeProfile(nextInput.profile, state.profile);
+    }
+    const nextConfigured = nextInput.configuredMode !== undefined ? nextInput.configuredMode : nextInput.mode;
+    if (nextConfigured !== undefined) {
+      state.configuredMode = normalizeHybridMode(nextConfigured, state.configuredMode);
+    }
+    if (nextInput.charging !== undefined) {
+      if (typeof nextInput.charging !== 'boolean') {
+        throw new Error('Field "charging" must be a boolean');
+      }
+      state.charging = nextInput.charging;
+    }
+    if (nextInput.networkType !== undefined) {
+      state.networkType = normalizeNetworkType(nextInput.networkType, state.networkType);
+    }
+
+    const next = resolveEffectiveMode(state);
+    resolved = next;
+
+    if (p2p) {
+      p2p.profile = next.profile;
+    }
+
+    if (previous.effectiveMode !== next.effectiveMode) {
+      if (next.effectiveMode === 'light') {
+        // full -> light: stop mining immediately, switch storage/p2p, persist headers.json without overwriting chain.json
+        if (miningController) {
+          miningController.stop();
+        }
+        if (storage && typeof storage.setMode === 'function') {
+          storage.setMode('light');
+        }
+        if (p2p && typeof p2p.setOperationMode === 'function') {
+          p2p.setOperationMode('light');
+        }
+        if (typeof persistHeaders === 'function') {
+          try {
+            persistHeaders();
+          } catch (err) {
+            if (logger && typeof logger.warn === 'function') {
+              logger.warn(`[HYBRID] No se pudo guardar headers.json: ${err.message}`);
+            }
+          }
+        }
+      } else {
+        // light -> full: switch storage/p2p to full, sync missing blocks from full peers, resume mining if configured
+        if (storage && typeof storage.setMode === 'function') {
+          storage.setMode('full');
+        }
+        if (p2p && typeof p2p.setOperationMode === 'function') {
+          p2p.setOperationMode('full');
+        }
+        if (p2p && typeof p2p.requestChainFromFullPeers === 'function') {
+          const fullHeight = blockchain && typeof blockchain.getLatestBlock === 'function'
+            ? blockchain.getLatestBlock().index
+            : 0;
+          const headerHeight = blockchain && typeof blockchain.getHeaderHeight === 'function'
+            ? blockchain.getHeaderHeight()
+            : fullHeight;
+          if (fullHeight < headerHeight || p2p.getPeers().some((p) => p.operationMode !== 'light' && p.remoteChainHeight > fullHeight)) {
+            p2p.requestChainFromFullPeers();
+          }
+        }
+        if (miningController && config.mineLoop && next.miningAllowed) {
+          miningController.start(config.mineIntervalMs);
+        }
+      }
+
+      emitter.emit('mode:changed', {
+        ...getStatus(),
+        previousMode: previous.effectiveMode,
+      });
+    } else if (
+      previous.profile !== next.profile ||
+      previous.configuredMode !== next.configuredMode ||
+      previous.charging !== next.charging ||
+      previous.networkType !== next.networkType
+    ) {
+      if (p2p && p2p.running && typeof p2p._sendPeerExchange === 'function') {
+        p2p._sendPeerExchange();
+      }
+      emitter.emit('state:changed', getStatus());
+    }
+
+    return getStatus();
+  }
+
+  return {
+    getStatus,
+    applyDeviceState({ charging, networkType } = {}) {
+      return _reconcile({ charging, networkType });
+    },
+    setConfiguredMode(mode) {
+      return _reconcile({ configuredMode: mode });
+    },
+    setProfile(profile) {
+      return _reconcile({ profile });
+    },
+    update(patch = {}) {
+      return _reconcile(patch);
+    },
+    on: emitter.on.bind(emitter),
+    once: emitter.once.bind(emitter),
+    off: emitter.off.bind(emitter),
+    removeListener: emitter.removeListener.bind(emitter),
+  };
+}
+
+function resolveAdvertisableHost(bindHost, { localMode = false } = {}) {
+  const host = String(bindHost || '127.0.0.1').trim();
+  if (host === '0.0.0.0' || host === '::') {
+    const ifaces = os.networkInterfaces();
+    for (const entries of Object.values(ifaces)) {
+      if (!Array.isArray(entries)) continue;
+      for (const info of entries) {
+        if (info && info.family === 'IPv4' && !info.internal && info.address) {
+          if (localMode || !isPrivateOrLocalHost(info.address)) {
+            return { host: info.address, isLoopbackFallback: false };
+          }
+        }
+      }
+    }
+    if (localMode) {
+      // Pick first private LAN IPv4 if available, else 127.0.0.1
+      for (const entries of Object.values(ifaces)) {
+        if (!Array.isArray(entries)) continue;
+        for (const info of entries) {
+          if (info && info.family === 'IPv4' && !info.internal && info.address) {
+            return { host: info.address, isLoopbackFallback: false };
+          }
+        }
+      }
+      return { host: '127.0.0.1', isLoopbackFallback: true };
+    }
+    return { host: null, isLoopbackFallback: false };
+  }
+
+  if (!localMode && isPrivateOrLocalHost(host)) {
+    return { host: null, isLoopbackFallback: false };
+  }
+  return { host, isLoopbackFallback: false };
+}
+
+function getConnectInfo({ config = {}, p2p, hybridModeController = null } = {}) {
+  const modeStatus = hybridModeController
+    ? hybridModeController.getStatus()
+    : {
+        profile: (p2p && p2p.profile) || 'pc',
+        effectiveMode: (p2p && p2p.operationMode) || 'full',
+      };
+  const localMode = Boolean(config.localMode || (p2p && p2p.localMode));
+  const port = p2p && p2p.port > 0 ? p2p.port : (config.port > 0 ? config.port : 0);
+  const rawHost = (p2p && p2p.host) || config.host || '127.0.0.1';
+
+  let endpoint = null;
+  let hint = null;
+
+  if (port > 0) {
+    const resolvedHost = resolveAdvertisableHost(rawHost, { localMode });
+    if (resolvedHost.host) {
+      const fmtHost = resolvedHost.host.includes(':') && !resolvedHost.host.startsWith('[')
+        ? `[${resolvedHost.host}]`
+        : resolvedHost.host;
+      endpoint = `ws://${fmtHost}:${port}`;
+    } else {
+      hint = 'El nodo escucha en una IP local/privada sin --local. Para aceptar pares externos usa --host 0.0.0.0 (con IP publica/VPS) o inicia con --local en red LAN.';
+    }
+  } else {
+    hint = 'El puerto P2P aun no esta asignado.';
+  }
+
+  const connectString = endpoint
+    ? buildJoinToken({
+        peers: [endpoint],
+        networkId: config.networkId || (p2p && p2p.networkId) || null,
+        relayNodeId: p2p && p2p.relayCapable ? p2p.nodeId : null,
+      })
+    : null;
+
+  const bootstrapCommand = connectString
+    ? `node index.js nodo --profile mobile --join "${connectString}"${localMode ? ' --local' : ''}`
+    : null;
+
+  return {
+    nodeId: p2p ? p2p.nodeId : null,
+    endpoint,
+    connectString,
+    bootstrapCommand,
+    relayCapable: p2p ? Boolean(p2p.relayCapable) : false,
+    effectiveMode: modeStatus.effectiveMode,
+    profile: modeStatus.profile,
+    hint,
+  };
+}
+
+function createGatewayServer({ config, storage, blockchain, p2p, hybridModeController = null, resolveDomain = null }) {
   const gatewayDomain = config && config.gatewayDomain
     ? String(config.gatewayDomain).trim().toLowerCase().replace(/\.+$/, '')
     : null;
+  const domainResolver = typeof resolveDomain === 'function'
+    ? resolveDomain
+    : (name) => resolveDomainForServing(name, { blockchain, p2p, hybridModeController });
 
   const endResponse = (res, statusCode, headers, bodyBuf, method) => {
     const buf = Buffer.isBuffer(bodyBuf) ? bodyBuf : Buffer.from(String(bodyBuf || ''), 'utf8');
@@ -1178,11 +1890,18 @@ function createGatewayServer({ config, storage, blockchain, p2p }) {
   };
 
   const servePublicDomain = async (res, method, record) => {
-    const tx = findTxById(blockchain, record.txId);
-    const pubKey = tx && tx.data && typeof tx.data.publicReadKey === 'string'
-      ? tx.data.publicReadKey.trim().toLowerCase()
+    let pubKey = typeof record.publicReadKey === 'string'
+      ? record.publicReadKey.trim().toLowerCase()
       : '';
-    if (!tx || !tx.data || !tx.data.isPublic || !HASH64_RE.test(pubKey)) {
+    let isPublic = Boolean(record.isPublic);
+    if (!pubKey || !isPublic) {
+      const tx = findTxById(blockchain, record.txId);
+      if (tx && tx.data && tx.data.isPublic && typeof tx.data.publicReadKey === 'string') {
+        pubKey = tx.data.publicReadKey.trim().toLowerCase();
+        isPublic = true;
+      }
+    }
+    if (!isPublic || !HASH64_RE.test(pubKey)) {
       sendGatewayJson(
         res,
         403,
@@ -1232,7 +1951,7 @@ function createGatewayServer({ config, storage, blockchain, p2p }) {
 
       const directChainHost = extractDirectChainHost(req.headers.host);
       if (directChainHost && pathname !== '/health' && pathname !== '/dns' && !pathname.startsWith('/dns/')) {
-        const record = blockchain.resolveName(directChainHost);
+        const record = await domainResolver(directChainHost);
         if (!record) {
           const html404 = `<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><title>Dominio no encontrado</title></head><body style="font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;padding:40px"><h1>Dominio .chain no encontrado</h1><p>No existe registro para <strong>${escapeHtml(directChainHost)}</strong>.</p><p><a style="color:#60a5fa" href="/">Volver al directorio</a></p></body></html>`;
           endResponse(res, 404, { ...PORTAL_SECURITY_HEADERS, 'Content-Type': 'text/html; charset=utf-8' }, html404, method);
@@ -1245,7 +1964,7 @@ function createGatewayServer({ config, storage, blockchain, p2p }) {
       if (gatewayDomain) {
         const subLabel = extractSubdomainLabel(req.headers.host, gatewayDomain);
         if (subLabel && subLabel !== 'www') {
-          const record = blockchain.resolveName(`${subLabel}.chain`) || blockchain.resolveName(subLabel);
+          const record = (await domainResolver(`${subLabel}.chain`)) || (await domainResolver(subLabel));
           if (!record) {
             const backUrl = config.localMode ? '/' : `https://${gatewayDomain}/`;
             const html404 = `<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><title>Dominio no encontrado</title></head><body style="font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0;padding:40px"><h1>Dominio .chain no encontrado</h1><p>No existe registro para <strong>${escapeHtml(subLabel)}.chain</strong>.</p><p><a style="color:#60a5fa" href="${escapeHtml(backUrl)}">Volver al directorio</a></p></body></html>`;
@@ -1270,6 +1989,7 @@ function createGatewayServer({ config, storage, blockchain, p2p }) {
         sendGatewayJson(res, 200, {
           ok: true,
           chainHeight: blockchain.getLatestBlock().index,
+          headersHeight: typeof blockchain.getHeaderHeight === 'function' ? blockchain.getHeaderHeight() : blockchain.getLatestBlock().index,
           isChainValid: blockchain.isChainValid(),
           publicDomainCount,
           gatewayCount: gateways.length,
@@ -1284,6 +2004,7 @@ function createGatewayServer({ config, storage, blockchain, p2p }) {
           .map((d) => ({
             name: d.name,
             contentHash: d.contentHash,
+            isPublic: Boolean(d.isPublic),
             title: d.title,
             fileName: d.fileName,
             updatedAt: d.updatedAt,
@@ -1294,6 +2015,7 @@ function createGatewayServer({ config, storage, blockchain, p2p }) {
         sendGatewayJson(res, 200, {
           gatewayDomain,
           chainHeight: blockchain.getLatestBlock().index,
+          headersHeight: typeof blockchain.getHeaderHeight === 'function' ? blockchain.getHeaderHeight() : blockchain.getLatestBlock().index,
           isChainValid: blockchain.isChainValid(),
           domains,
           gateways,
@@ -1307,12 +2029,11 @@ function createGatewayServer({ config, storage, blockchain, p2p }) {
           sendGatewayJson(res, 400, { error: 'Invalid virtual domain name' }, method);
           return;
         }
-        const record = blockchain.resolveName(rawName);
-        if (!record) {
+        const enriched = await domainResolver(rawName);
+        if (!enriched) {
           sendGatewayJson(res, 404, { error: 'Virtual domain not found' }, method);
           return;
         }
-        const enriched = enrichNameRecord(blockchain, record);
         sendGatewayJson(res, 200, {
           name: enriched.name,
           contentHash: enriched.contentHash,
@@ -1332,7 +2053,7 @@ function createGatewayServer({ config, storage, blockchain, p2p }) {
           sendGatewayJson(res, 400, { error: 'Invalid virtual domain name' }, method, VIEWER_SECURITY_HEADERS);
           return;
         }
-        const record = blockchain.resolveName(rawName);
+        const record = await domainResolver(rawName);
         if (!record) {
           sendGatewayJson(res, 404, { error: 'Virtual domain not found' }, method, VIEWER_SECURITY_HEADERS);
           return;
@@ -1351,6 +2072,13 @@ function createGatewayServer({ config, storage, blockchain, p2p }) {
 }
 
 function createNodeRuntime(config, { logger = console } = {}) {
+  const initialMode = resolveEffectiveMode({
+    profile: config.profile,
+    configuredMode: config.hybridMode,
+    charging: config.charging,
+    networkType: config.networkType,
+  });
+
   const wallet = config.gatewayOnly
     ? (fs.existsSync(path.join(config.dataDir, 'wallet.json'))
       ? loadOrCreateWallet(config.dataDir)
@@ -1359,9 +2087,26 @@ function createNodeRuntime(config, { logger = console } = {}) {
   const storage = new DistributedStorage({
     storageDir: path.join(config.dataDir, 'storage'),
     chunkSize: config.chunkSize,
+    mode: initialMode.effectiveMode,
+    cacheMaxBytes: config.cacheMaxBytes || DEFAULT_CACHE_MAX_BYTES,
+    cacheTtlMs: config.cacheTtlMs || DEFAULT_CACHE_TTL_MS,
+    cacheMaxEntries: config.cacheMaxEntries || DEFAULT_CACHE_MAX_ENTRIES,
   });
   const blockchain = loadOrCreateBlockchain(config, config.dataDir, logger);
-  const saveChain = () => saveBlockchain(config.dataDir, blockchain);
+  if (!config.gatewayOnly || fs.existsSync(path.join(config.dataDir, 'headers.json'))) {
+    loadHeaders(config.dataDir, blockchain, logger);
+  }
+
+  const saveHeadersFn = () => saveHeaders(config.dataDir, blockchain);
+  let hybridModeController = null;
+  const saveChain = () => {
+    if (hybridModeController && hybridModeController.getStatus().effectiveMode === 'light') {
+      return saveHeadersFn();
+    }
+    const chainPath = saveBlockchain(config.dataDir, blockchain);
+    saveHeadersFn();
+    return chainPath;
+  };
 
   const p2p = new P2PNode({
     host: config.host,
@@ -1378,6 +2123,28 @@ function createNodeRuntime(config, { logger = console } = {}) {
     pingIntervalMs: config.pingIntervalMs || 5000,
     publicGatewayUrl: config.publicGatewayUrl || null,
     publicGatewayDomain: config.gatewayDomain || null,
+    profile: initialMode.profile,
+    operationMode: initialMode.effectiveMode,
+    relayCapable: config.relayCapable !== undefined ? config.relayCapable : null,
+  });
+
+  const miningController = createMiningController({
+    config,
+    wallet,
+    blockchain,
+    p2p,
+    saveChain,
+    logger,
+  });
+
+  hybridModeController = createHybridModeController({
+    config,
+    storage,
+    p2p,
+    blockchain,
+    miningController,
+    saveHeaders: saveHeadersFn,
+    logger,
   });
 
   p2p.on('block:received', () => {
@@ -1394,23 +2161,104 @@ function createNodeRuntime(config, { logger = console } = {}) {
       // Keep node running if persistence temporarily fails
     }
   });
-
-  const miningController = createMiningController({
-    config,
-    wallet,
-    blockchain,
-    p2p,
-    saveChain,
-    logger,
+  p2p.on('headers:synced', () => {
+    try {
+      saveHeadersFn();
+    } catch (_err) {
+      // Keep node running if persistence temporarily fails
+    }
+  });
+  p2p.on('header:received', () => {
+    try {
+      saveHeadersFn();
+    } catch (_err) {
+      // Keep node running if persistence temporarily fails
+    }
   });
 
-  return { wallet, storage, blockchain, p2p, miningController, saveChain };
+  const resolveDomain = (name) => resolveDomainForServing(name, {
+    blockchain,
+    p2p,
+    hybridModeController,
+  });
+
+  return {
+    wallet,
+    storage,
+    blockchain,
+    p2p,
+    miningController,
+    hybridModeController,
+    saveChain,
+    saveHeaders: saveHeadersFn,
+    resolveDomainForServing: resolveDomain,
+  };
 }
 
-function createApiServer({ config, wallet, storage, blockchain, p2p, miningController = null, saveChain = null }) {
+function createApiServer({
+  config,
+  wallet,
+  storage,
+  blockchain,
+  p2p,
+  miningController = null,
+  hybridModeController = null,
+  saveChain = null,
+  saveHeaders: saveHeadersOpt = null,
+  dnsPort = null,
+  getDnsPort = null,
+}) {
+  const persistHeaders = typeof saveHeadersOpt === 'function'
+    ? saveHeadersOpt
+    : () => (config && config.dataDir ? saveHeaders(config.dataDir, blockchain) : null);
+
+  const effectiveController = hybridModeController || createHybridModeController({
+    config: {
+      profile: config && config.profile ? config.profile : (p2p && p2p.profile) || 'pc',
+      hybridMode: config && config.hybridMode ? config.hybridMode : (p2p && p2p.operationMode === 'light' ? 'light' : 'auto'),
+      charging: config && config.charging !== undefined ? config.charging : undefined,
+      networkType: config && config.networkType ? config.networkType : undefined,
+      mineLoop: config && config.mineLoop,
+      mineIntervalMs: config && config.mineIntervalMs,
+    },
+    storage,
+    p2p,
+    blockchain,
+    miningController,
+    saveHeaders: persistHeaders,
+  });
+
   const persistChain = typeof saveChain === 'function'
     ? saveChain
-    : () => saveBlockchain(config.dataDir, blockchain);
+    : () => {
+        if (effectiveController.getStatus().effectiveMode === 'light') {
+          return persistHeaders();
+        }
+        const p = saveBlockchain(config.dataDir, blockchain);
+        persistHeaders();
+        return p;
+      };
+
+  const resolveDomain = (name) => resolveDomainForServing(name, {
+    blockchain,
+    p2p,
+    hybridModeController: effectiveController,
+  });
+
+  const rejectIfLightMode = (res) => {
+    const st = effectiveController.getStatus();
+    if (st.effectiveMode === 'light') {
+      sendJson(res, 409, {
+        error: 'Operation disabled in light mode',
+        code: 'LIGHT_MODE_ACTIVE',
+        effectiveMode: st.effectiveMode,
+        profile: st.profile,
+        reason: st.reason,
+      });
+      return true;
+    }
+    return false;
+  };
 
   const server = http.createServer(async (req, res) => {
     let isViewerRoute = false;
@@ -1427,16 +2275,13 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
           sendJson(res, 405, { error: 'Method Not Allowed on .chain host' }, { ...VIEWER_SECURITY_HEADERS, Allow: 'GET, HEAD' });
           return;
         }
-        const record = blockchain.resolveName(directChainHost);
+        const record = await resolveDomain(directChainHost);
         if (!record) {
           sendJson(res, 404, { error: 'Virtual domain not found' }, VIEWER_SECURITY_HEADERS);
           return;
         }
-        const tx = findTxById(blockchain, record.txId);
-        const pubKey = tx && tx.data && typeof tx.data.publicReadKey === 'string'
-          ? tx.data.publicReadKey.trim().toLowerCase()
-          : '';
-        if (!tx || !tx.data || !tx.data.isPublic || !HASH64_RE.test(pubKey)) {
+        const pubKey = record.publicReadKey ? record.publicReadKey.trim().toLowerCase() : '';
+        if (!record.isPublic || !HASH64_RE.test(pubKey)) {
           sendJson(res, 403, { error: 'Private .chain page; use http://127.0.0.1:<apiPort>/ver/<name>?key=<HEX>.' }, VIEWER_SECURITY_HEADERS);
           return;
         }
@@ -1470,6 +2315,7 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
           blockchain,
           p2p,
           miningController,
+          hybridModeController: effectiveController,
           apiPort: config.apiPort,
         });
         const buf = Buffer.from(html, 'utf8');
@@ -1482,6 +2328,56 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
         return;
       }
 
+      if (method === 'GET' && pathname === '/dns') {
+        const reg = getEnrichedNameRegistry(blockchain);
+        const domains = Object.values(reg)
+          .filter((d) => d && d.isPublic)
+          .map((d) => ({
+            name: d.name,
+            contentHash: d.contentHash,
+            isPublic: Boolean(d.isPublic),
+            title: d.title,
+            fileName: d.fileName,
+            updatedAt: d.updatedAt,
+            blockIndex: d.blockIndex,
+            url: `/ver/${encodeURIComponent(d.name)}`,
+          }));
+        const gateways = typeof p2p.getKnownGateways === 'function' ? p2p.getKnownGateways() : [];
+        sendJson(res, 200, {
+          gatewayDomain: null,
+          chainHeight: blockchain.getLatestBlock().index,
+          headersHeight: typeof blockchain.getHeaderHeight === 'function' ? blockchain.getHeaderHeight() : blockchain.getLatestBlock().index,
+          isChainValid: blockchain.isChainValid(),
+          domains,
+          gateways,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname.startsWith('/dns/')) {
+        const rawName = decodeURIComponent(pathname.slice('/dns/'.length));
+        if (!isValidVirtualName(rawName)) {
+          sendJson(res, 400, { error: 'Invalid virtual domain name' });
+          return;
+        }
+        const enriched = await resolveDomain(rawName);
+        if (!enriched) {
+          sendJson(res, 404, { error: 'Virtual domain not found' });
+          return;
+        }
+        sendJson(res, 200, {
+          name: enriched.name,
+          contentHash: enriched.contentHash,
+          isPublic: enriched.isPublic,
+          title: enriched.title,
+          fileName: enriched.fileName,
+          updatedAt: enriched.updatedAt,
+          blockIndex: enriched.blockIndex,
+          url: enriched.isPublic ? `/ver/${encodeURIComponent(enriched.name)}` : null,
+        });
+        return;
+      }
+
       if (method === 'GET' && pathname.startsWith('/ver/')) {
         isViewerRoute = true;
         const rawName = decodeURIComponent(pathname.slice('/ver/'.length));
@@ -1489,7 +2385,7 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
           sendJson(res, 400, { error: 'Invalid virtual domain name' }, VIEWER_SECURITY_HEADERS);
           return;
         }
-        const record = blockchain.resolveName(rawName);
+        const record = await resolveDomain(rawName);
         if (!record) {
           sendJson(res, 404, { error: 'Virtual domain not found' }, VIEWER_SECURITY_HEADERS);
           return;
@@ -1497,11 +2393,8 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
 
         let keyHex = String(reqUrl.searchParams.get('key') || '').trim().toLowerCase();
         if (!keyHex) {
-          const tx = findTxById(blockchain, record.txId);
-          const pubKey = tx && tx.data && typeof tx.data.publicReadKey === 'string'
-            ? tx.data.publicReadKey.trim().toLowerCase()
-            : '';
-          if (tx && tx.data && tx.data.isPublic && HASH64_RE.test(pubKey)) {
+          const pubKey = record.publicReadKey ? record.publicReadKey.trim().toLowerCase() : '';
+          if (record.isPublic && HASH64_RE.test(pubKey)) {
             keyHex = pubKey;
           } else {
             sendJson(
@@ -1548,6 +2441,9 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
 
       if (method === 'GET' && pathname === '/status') {
         const p2pStats = p2p.getStats();
+        const modeStatus = effectiveController.getStatus();
+        const connectInfo = getConnectInfo({ config, p2p, hybridModeController: effectiveController });
+        const activeDnsPort = typeof getDnsPort === 'function' ? getDnsPort() : dnsPort;
         sendJson(res, 200, {
           nodeId: p2p.nodeId,
           publicKey: p2p.publicKey,
@@ -1562,14 +2458,106 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
           knownPeerCount: p2pStats.knownPeerCount,
           p2pPort: p2p.port,
           apiPort: config.apiPort,
+          dnsPort: activeDnsPort !== undefined ? activeDnsPort : null,
           chainHeight: blockchain.getLatestBlock().index,
+          headersHeight: typeof blockchain.getHeaderHeight === 'function' ? blockchain.getHeaderHeight() : blockchain.getLatestBlock().index,
           isChainValid: blockchain.isChainValid(),
           difficulty: blockchain.difficulty,
           pendingTransactions: blockchain.pendingTransactions.length,
           miningActive: miningController ? miningController.getStatus().active : false,
+          profile: modeStatus.profile,
+          configuredMode: modeStatus.configuredMode,
+          effectiveMode: modeStatus.effectiveMode,
+          powerState: modeStatus.powerState,
+          networkState: modeStatus.networkState,
+          modeReason: modeStatus.reason,
+          connectString: connectInfo.connectString,
+          cacheStats: typeof storage.getCacheStats === 'function' ? storage.getCacheStats() : null,
+          relayStats: typeof p2p.getRelayStatus === 'function' ? p2p.getRelayStatus() : null,
           peers: p2p.getPeers(),
           storage: storage.getStats(),
           p2pStats,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/mode') {
+        sendJson(res, 200, effectiveController.getStatus());
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/mode') {
+        const body = await readJsonBody(req);
+        const updated = effectiveController.update({
+          profile: body.profile,
+          mode: body.mode,
+          configuredMode: body.configuredMode,
+          charging: body.charging,
+          networkType: body.networkType,
+        });
+        sendJson(res, 200, updated);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/connect-info') {
+        sendJson(res, 200, getConnectInfo({ config, p2p, hybridModeController: effectiveController }));
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/peers/connect') {
+        const body = await readJsonBody(req);
+        if (!body.target || typeof body.target !== 'string') {
+          sendJson(res, 400, { error: 'Field "target" (ws://... or chain://...) is required' });
+          return;
+        }
+        const parsedTarget = parseJoinTarget(body.target, {
+          localMode: Boolean((config && config.localMode) || p2p.localMode),
+        });
+        const connected = [];
+        for (const ep of parsedTarget.peers) {
+          const peerInfo = await p2p.connectToPeer(ep);
+          connected.push({
+            endpoint: ep,
+            nodeId: peerInfo.nodeId,
+            handshaked: Boolean(peerInfo.handshaked),
+            operationMode: peerInfo.operationMode,
+          });
+        }
+        sendJson(res, 200, { connected: true, peers: connected });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/relay/send') {
+        const body = await readJsonBody(req);
+        if (!body.toNodeId || typeof body.toNodeId !== 'string') {
+          sendJson(res, 400, { error: 'Field "toNodeId" is required' });
+          return;
+        }
+        const msgPayload = body.message !== undefined ? body.message : body.body;
+        if (msgPayload === undefined) {
+          sendJson(res, 400, { error: 'Field "message" (or "body") is required' });
+          return;
+        }
+        const result = await p2p.sendEncryptedViaRelay(body.toNodeId.trim(), msgPayload, {
+          relayNodeId: typeof body.relayNodeId === 'string' && body.relayNodeId.trim() ? body.relayNodeId.trim() : null,
+          timeoutMs: Number.isInteger(body.timeoutMs) && body.timeoutMs > 0 ? body.timeoutMs : 10000,
+          ttlMs: Number.isInteger(body.ttlMs) && body.ttlMs > 0 ? body.ttlMs : 300000,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/relay/mailbox') {
+        const doPoll = parseBoolean(reqUrl.searchParams.get('poll'), false);
+        const relayNodeId = reqUrl.searchParams.get('relayNodeId') || null;
+        let polledPeers = 0;
+        if (doPoll && typeof p2p.pollRelayMailbox === 'function') {
+          polledPeers = p2p.pollRelayMailbox(relayNodeId);
+        }
+        sendJson(res, 200, {
+          polledPeers,
+          relayStatus: typeof p2p.getRelayStatus === 'function' ? p2p.getRelayStatus() : null,
+          messages: typeof p2p.getReceivedRelayMessages === 'function' ? p2p.getReceivedRelayMessages() : [],
         });
         return;
       }
@@ -1598,6 +2586,7 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
       }
 
       if (method === 'POST' && pathname === '/mining/start') {
+        if (rejectIfLightMode(res)) return;
         if (!miningController) {
           sendJson(res, 400, { error: 'Mining controller not enabled on this runtime' });
           return;
@@ -1657,16 +2646,17 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
 
       if (method === 'GET' && pathname.startsWith('/names/')) {
         const rawName = decodeURIComponent(pathname.slice('/names/'.length));
-        const record = blockchain.resolveName(rawName);
+        const record = await resolveDomain(rawName);
         if (!record) {
           sendJson(res, 404, { error: `Virtual domain not found: ${rawName}` });
           return;
         }
-        sendJson(res, 200, enrichNameRecord(blockchain, record));
+        sendJson(res, 200, record);
         return;
       }
 
       if (method === 'POST' && pathname === '/mine') {
+        if (rejectIfLightMode(res)) return;
         try {
           const block = blockchain.minePendingTransactions(wallet.address);
           p2p.broadcastBlock(block);
@@ -1688,6 +2678,7 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
       }
 
       if (method === 'POST' && pathname === '/transfer') {
+        if (rejectIfLightMode(res)) return;
         const body = await readJsonBody(req);
         const to = body.to;
         const amount = Number(body.amount);
@@ -1759,6 +2750,7 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
       }
 
       if (method === 'POST' && pathname === '/publish') {
+        if (rejectIfLightMode(res)) return;
         const body = await readJsonBody(req);
         const filePath = body.filePath;
         const name = body.name;
@@ -1873,6 +2865,7 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
       }
 
       if (method === 'POST' && pathname === '/update-name') {
+        if (rejectIfLightMode(res)) return;
         const body = await readJsonBody(req);
         const name = body.name;
         const autoMine = body.autoMine !== undefined ? Boolean(body.autoMine) : true;
@@ -2026,7 +3019,7 @@ function createApiServer({ config, wallet, storage, blockchain, p2p, miningContr
           return;
         }
 
-        const record = blockchain.resolveName(name);
+        const record = await resolveDomain(name);
         if (!record) {
           sendJson(res, 404, { error: `Virtual domain not found: ${name}` });
           return;
@@ -2679,8 +3672,9 @@ async function runMenuMode(config) {
       console.log('============================================================');
       if (nodeOnline && status) {
         const mineriaTxt = mining && mining.active ? 'ACTIVA' : 'DETENIDA';
-        console.log(`Nodo:   ACTIVO (Portal http://127.0.0.1:${status.apiPort}/)`);
-        console.log(`Estado: peers=${(status.peers || []).length} | altura=#${status.chainHeight} | saldo=${formatCoins(status.balance)} | mineria=${mineriaTxt}`);
+        const modeTxt = status.effectiveMode ? `${status.profile || 'pc'}/${status.effectiveMode}` : 'pc/full';
+        console.log(`Nodo:   ACTIVO (Portal http://127.0.0.1:${status.apiPort}/ | modo=${modeTxt})`);
+        console.log(`Estado: peers=${(status.peers || []).length} | altura=#${status.chainHeight} (cabeceras=#${status.headersHeight ?? status.chainHeight}) | saldo=${formatCoins(status.balance)} | mineria=${mineriaTxt}`);
         console.log(`Reglas: ${formatCoins(status.rewardPerBlock)} tokens/bloque | intervalo ${formatIntervalMinutes(status.blockIntervalMs)} | proximo en ${formatDurationMs(status.nextBlockInMs)}`);
       } else {
         const extra = localHeight !== null ? ` | local altura=#${localHeight} | saldo=${formatCoins(localBalance)}` : '';
@@ -2693,10 +3687,11 @@ async function runMenuMode(config) {
       console.log('  3 - Proceso de minado');
       console.log('  4 - Servicio en segundo plano / inicio automatico');
       console.log(`  5 - Ver directorio web local (http://127.0.0.1:${nodeOnline && status ? status.apiPort : apiPort}/)`);
+      console.log('  6 - Modo hibrido, enlace --join y buzon relay');
       console.log('  0 - Salir');
       console.log('============================================================');
 
-      const choiceRaw = await reader.ask('Elige una opcion [0-5]: ');
+      const choiceRaw = await reader.ask('Elige una opcion [0-6]: ');
       if (choiceRaw === null) {
         console.log('\nSaliendo del menu. Si el nodo esta activo, sigue trabajando en segundo plano.');
         break;
@@ -2838,7 +3833,55 @@ async function runMenuMode(config) {
         continue;
       }
 
-      console.log('Opcion no valida. Escribe 1, 2, 3, 4, 5 o 0.');
+      if (choice === '6') {
+        if (!nodeOnline) {
+          console.log('\n[HIBRIDO] El nodo local esta detenido. Inicia el nodo para consultar /mode, /connect-info y /relay/mailbox.');
+          continue;
+        }
+        try {
+          const [modeInfo, connInfo, mailbox] = await Promise.all([
+            httpJsonRequest(config.api, 'GET', '/mode', null, 1500),
+            httpJsonRequest(config.api, 'GET', '/connect-info', null, 1500),
+            httpJsonRequest(config.api, 'GET', '/relay/mailbox?poll=true', null, 2000),
+          ]);
+          console.log('\n--- MODO HIBRIDO Y CONEXION ---');
+          console.log(`Perfil:         ${modeInfo.profile} | configurado=${modeInfo.configuredMode} | efectivo=${modeInfo.effectiveMode} (${modeInfo.reason})`);
+          console.log(`Energia / Red:  charging=${modeInfo.charging} | network=${modeInfo.networkType}`);
+          console.log(`Relay capaz:    ${connInfo.relayCapable ? 'SI (puente PC/Wi-Fi)' : 'NO'}`);
+          if (connInfo.endpoint) {
+            console.log(`Endpoint P2P:   ${connInfo.endpoint}`);
+            console.log(`Enlace --join:  ${connInfo.connectString}`);
+          } else if (connInfo.hint) {
+            console.log(`Conexion:       ${connInfo.hint}`);
+          }
+          const msgs = Array.isArray(mailbox.messages) ? mailbox.messages : [];
+          console.log(`Buzon relay:    ${msgs.length} mensaje(s) recibido(s)`);
+          const subRaw = await reader.ask('[m] Cambiar modo (auto/light/full) | [c] Conectar peer (--join/ws) | [Enter] Volver: ');
+          if (subRaw === null) {
+            console.log('\nSaliendo del menu. Si el nodo esta activo, sigue trabajando en segundo plano.');
+            break;
+          }
+          const sub = subRaw.trim().toLowerCase();
+          if (sub === 'm') {
+            const nextMode = await reader.ask('Modo [auto/light/full]: ');
+            if (nextMode && nextMode.trim()) {
+              const updated = await httpJsonRequest(config.api, 'POST', '/mode', { mode: nextMode.trim().toLowerCase() });
+              console.log(`[HIBRIDO] Actualizado: efectivo=${updated.effectiveMode} (${updated.reason})`);
+            }
+          } else if (sub === 'c') {
+            const target = await reader.ask('Destino (ws://... o chain://...): ');
+            if (target && target.trim()) {
+              const res = await httpJsonRequest(config.api, 'POST', '/peers/connect', { target: target.trim() });
+              console.log(`[P2P] Conectado: ${JSON.stringify(res.peers)}`);
+            }
+          }
+        } catch (err) {
+          console.error(`[ERROR] ${err.message}`);
+        }
+        continue;
+      }
+
+      console.log('Opcion no valida. Escribe 1, 2, 3, 4, 5, 6 o 0.');
     }
   } finally {
     reader.close();
@@ -3212,10 +4255,20 @@ async function runDemo(config) {
 
 async function runNodeMode(config) {
   const runtime = createNodeRuntime(config);
-  const { wallet, storage, blockchain, p2p, miningController, saveChain } = runtime;
+  const {
+    wallet,
+    storage,
+    blockchain,
+    p2p,
+    miningController,
+    hybridModeController,
+    saveChain,
+    saveHeaders: persistHeaders,
+    resolveDomainForServing: resolveDomain,
+  } = runtime;
 
   p2p.on('peer:handshake', (peer) => {
-    console.log(`[P2P] Handshake ECDSA completado con ${peer.nodeId} (region=${peer.region || 'n/a'})`);
+    console.log(`[P2P] Handshake ECDSA completado con ${peer.nodeId} (region=${peer.region || 'n/a'}, mode=${peer.operationMode || 'full'})`);
   });
   p2p.on('peer:discovered', (peer) => {
     console.log(`[DISCOVERY] Peer descubierto via PEER_EXCHANGE: ${peer.nodeId} (region=${peer.region || 'n/a'})`);
@@ -3226,6 +4279,9 @@ async function runNodeMode(config) {
   p2p.on('block:received', (evt) => {
     console.log(`[BLOCK] Nuevo bloque #${evt.block.index} recibido (${evt.block.hash.slice(0, 12)}...)`);
   });
+  p2p.on('headers:synced', (evt) => {
+    console.log(`[HEADERS] Cabeceras sincronizadas (altura=#${evt.headerHeight})`);
+  });
   p2p.on('manifest:received', (evt) => {
     console.log(`[STORAGE] Manifest recibido ${evt.contentHash.slice(0, 12)}... (nuevo=${evt.isNew})`);
   });
@@ -3235,19 +4291,71 @@ async function runNodeMode(config) {
   p2p.on('peer:security_blocked', (evt) => {
     console.warn(`[SECURITY] Mensaje bloqueado (${evt.reason}, peer=${evt.nodeId || evt.peerId})`);
   });
+  hybridModeController.on('mode:changed', (evt) => {
+    console.log(`[HYBRID] Modo cambiado ${evt.previousMode} -> ${evt.effectiveMode} (perfil=${evt.profile}, razon=${evt.reason})`);
+  });
 
   await p2p.start();
   writePidFile(config.dataDir);
+  const initialMode = hybridModeController.getStatus();
   const p2pScope = p2p.host === '127.0.0.1' ? 'interno (NO expuesto a Internet/Wi-Fi)' : `red (${p2p.host})`;
   console.log(`[NODE] P2P ${p2pScope} en ws://${p2p.host}:${p2p.port} (localMode=${p2p.localMode}, region=${p2p.region || 'n/a'})`);
+  console.log(`[NODE] Perfil:  ${initialMode.profile} | modo=${initialMode.effectiveMode} (${initialMode.reason}) | relay=${p2p.relayCapable}`);
   console.log(`[NODE] Node ID: ${p2p.nodeId}`);
   console.log(`[NODE] Wallet:  ${wallet.address}`);
   console.log(`[NODE] Reglas:  ${formatCoins(blockchain.miningReward)} tokens/bloque | intervalo minimo: ${formatIntervalMinutes(blockchain.minBlockIntervalMs)}`);
-  console.log(`[NODE] Cadena:  altura #${blockchain.getLatestBlock().index} (persistencia en chain.json)`);
+  console.log(`[NODE] Cadena:  altura #${blockchain.getLatestBlock().index} | cabeceras #${blockchain.getHeaderHeight()}`);
+
+  const connectInfo = getConnectInfo({ config, p2p, hybridModeController });
+  if (connectInfo.connectString) {
+    console.log(`[JOIN] Token de conexion: ${connectInfo.connectString}`);
+  }
+
+  let dnsServer = null;
+  const shouldStartDns =
+    !config.gatewayOnly &&
+    (config.dnsEnabled === true || (config.dnsEnabled === null && initialMode.effectiveMode === 'light'));
+
+  const ensureDnsStarted = async () => {
+    if (dnsServer || config.gatewayOnly || config.dnsEnabled === false) return;
+    dnsServer = new ChainDnsServer({
+      host: config.dnsHost || '127.0.0.1',
+      port: Number.isInteger(config.dnsPort) ? config.dnsPort : 0,
+      defaultGatewayIp: config.gatewayIp || '127.0.0.1',
+      blockchain,
+      nameResolver: (domain) => resolveDomain(domain),
+      upstreamDns: config.upstreamDns || null,
+    });
+    await dnsServer.start();
+    console.log(`[DNS] Servidor DNS local *.chain escuchando en udp://${dnsServer.host}:${dnsServer.port}`);
+  };
+
+  if (shouldStartDns) {
+    await ensureDnsStarted();
+  }
+
+  hybridModeController.on('mode:changed', (evt) => {
+    if (evt.effectiveMode === 'light' && config.dnsEnabled !== false && !dnsServer) {
+      ensureDnsStarted().catch((err) => {
+        console.warn(`[DNS] No se pudo iniciar servidor DNS embebido: ${err.message}`);
+      });
+    }
+  });
 
   let apiServer = null;
   if (config.apiPort > 0) {
-    apiServer = createApiServer({ config, wallet, storage, blockchain, p2p, miningController, saveChain });
+    apiServer = createApiServer({
+      config,
+      wallet,
+      storage,
+      blockchain,
+      p2p,
+      miningController,
+      hybridModeController,
+      saveChain,
+      saveHeaders: persistHeaders,
+      getDnsPort: () => (dnsServer ? dnsServer.port : null),
+    });
     await new Promise((resolve, reject) => {
       apiServer.once('error', reject);
       apiServer.listen({ port: config.apiPort, host: '127.0.0.1', ipv6Only: false }, () => {
@@ -3266,7 +4374,14 @@ async function runNodeMode(config) {
 
   let gatewayServer = null;
   if (config.gatewayPort > 0) {
-    gatewayServer = createGatewayServer({ config, storage, blockchain, p2p });
+    gatewayServer = createGatewayServer({
+      config,
+      storage,
+      blockchain,
+      p2p,
+      hybridModeController,
+      resolveDomain,
+    });
     await new Promise((resolve, reject) => {
       gatewayServer.once('error', reject);
       gatewayServer.listen({ port: config.gatewayPort, host: config.gatewayHost || '127.0.0.1', ipv6Only: false }, () => {
@@ -3368,9 +4483,11 @@ async function runNodeMode(config) {
     reconnectTimer.unref();
   }
 
-  if (config.mineLoop) {
+  if (config.mineLoop && hybridModeController.getStatus().miningAllowed === true) {
     miningController.start(config.mineIntervalMs);
     console.log(`[MINER] Minado continuo automatico activado (cadencia=${formatIntervalMinutes(blockchain.minBlockIntervalMs)})`);
+  } else if (config.mineLoop) {
+    console.log(`[MINER] Minado automatico en espera: modo actual=${hybridModeController.getStatus().effectiveMode} (${hybridModeController.getStatus().reason})`);
   }
 
   const shutdown = async (signal) => {
@@ -3380,12 +4497,15 @@ async function runNodeMode(config) {
       clearInterval(reconnectTimer);
       reconnectTimer = null;
     }
-    console.log(`\n[NODE] Recibido ${signal}, cerrando y guardando chain.json...`);
+    console.log(`\n[NODE] Recibido ${signal}, cerrando y guardando estado...`);
     await miningController.shutdown();
     try {
       saveChain();
     } catch (_err) {
       // Ignore save error during shutdown
+    }
+    if (dnsServer) {
+      await dnsServer.stop();
     }
     if (tunnelClient) {
       await tunnelClient.stop();
@@ -3570,6 +4690,18 @@ if (require.main === module) {
 }
 
 module.exports = {
+  VALID_PROFILES,
+  VALID_HYBRID_MODES,
+  VALID_NETWORK_TYPES,
+  resolveEffectiveMode,
+  createHybridModeController,
+  buildJoinToken,
+  parseJoinTarget,
+  getConnectInfo,
+  getEnrichedNameRegistry,
+  resolveDomainForServing,
+  loadHeaders,
+  saveHeaders,
   buildConfig,
   createNodeRuntime,
   createApiServer,
