@@ -11,7 +11,8 @@
     "start": "node index.js",
     "node1": "node index.js --port 3001 --api-port 4001",
     "node2": "node index.js --port 3002 --api-port 4002 --peers ws://127.0.0.1:3001",
-    "demo": "node index.js --mode demo"
+    "demo": "node index.js --mode demo",
+    "test": "node --test test/*.test.js"
   },
   "dependencies": {}
 }
