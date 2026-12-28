@@ -10,19 +10,21 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Isolated loopback-only HTTP/1.1 gateway (127.0.0.1) serving:
- * - Zero-JS Spanish portal at GET /
- * - Sandboxed .chain pages at GET /ver/:name (and via Host: *.chain for VpnService TCP bridge)
- * - JSON endpoints: /health, /status, /dns, /dns/:name, /mode (GET/POST, loopback Host only)
+ * Isolated loopback-only HTTP/1.1 gateway (127.0.0.1) serving a mobile-friendly
+ * zero-JS Spanish portal with live cadence/countdown, mining state, P2P diagnostics,
+ * Merkle-verified .chain directory, and recent block sequence.
  */
 public final class LocalGatewayServer {
     private static final String CSP_VIEWER =
@@ -242,40 +244,109 @@ public final class LocalGatewayServer {
         }
     }
 
+    @SuppressWarnings("unchecked")
     private String buildPortalHtml() {
         Map<String, Object> st = engine.getStatusSnapshot();
         HybridModePolicy.Status mode = engine.getModeStatus();
-        StringBuilder rows = new StringBuilder();
+        String mState = JsonCodec.getString(st, "miningState", "paused_light");
+        String countdown = JsonCodec.getString(st, "nextBlockCountdown", "listo ahora");
+        String intervalLabel = JsonCodec.getString(st, "blockIntervalLabel", "20 min");
+        long nextIdx = JsonCodec.getLong(st, "nextBlockIndex", 1L);
+        String miningLabel;
+        if ("hashing".equals(mState)) {
+            miningLabel = "Minando #" + JsonCodec.getLong(st, "miningTargetIndex", nextIdx)
+                    + " (" + JsonCodec.getLong(st, "hashRateHps", 0L) + " H/s)";
+        } else if ("waiting_interval".equals(mState)) {
+            miningLabel = "En espera (" + countdown + ")";
+        } else if ("waiting_sync".equals(mState)) {
+            miningLabel = "Sincronizando cadena";
+        } else if ("ready".equals(mState)) {
+            miningLabel = "Listo para minar #" + nextIdx;
+        } else if ("paused_light".equals(mState)) {
+            miningLabel = "Pausada (modo ligero)";
+        } else {
+            miningLabel = "Detenida";
+        }
+
+        StringBuilder domainRows = new StringBuilder();
         List<Map<String, Object>> pub = engine.chain.listPublicDomains();
         if (pub.isEmpty()) {
-            rows.append("<tr><td colspan=\"3\" class=\"muted\">Aun no hay dominios .chain cacheados. Abre http://web.chain o /ver/web.chain.</td></tr>");
+            domainRows.append("<tr><td colspan=\"3\" class=\"muted\">Sin dominios .chain todavia. Conecta un nodo PC con dominios publicados o abre http://web.chain.</td></tr>");
         } else {
             for (Map<String, Object> d : pub) {
                 String n = esc(String.valueOf(d.get("name")));
-                String blk = String.valueOf(d.get("blockIndex"));
-                rows.append("<tr><td><strong>").append(n).append("</strong></td><td>#").append(esc(blk))
+                String blk = esc(String.valueOf(d.get("blockIndex")));
+                domainRows.append("<tr><td><strong>").append(n).append("</strong><div class=\"sub\">http://")
+                        .append(n).append("</div></td><td>#").append(blk)
                         .append("</td><td><a class=\"btn\" href=\"/ver/").append(n).append("\">Abrir</a></td></tr>");
             }
         }
+
+        StringBuilder blkRows = new StringBuilder();
+        SimpleDateFormat fmt = new SimpleDateFormat("HH:mm:ss", Locale.US);
+        List<Map<String, Object>> recents = engine.chain.getRecentBlocksSummary(8);
+        for (Map<String, Object> b : recents) {
+            long idx = JsonCodec.getLong(b, "index", 0L);
+            String h = JsonCodec.getString(b, "hash", "");
+            String hShort = h.length() > 14 ? h.substring(0, 14) + "..." : h;
+            long ts = JsonCodec.getLong(b, "timestamp", 0L);
+            String timeStr = idx == 0L ? "Genesis" : fmt.format(new Date(ts));
+            blkRows.append("<tr><td class=\"mono\">#").append(idx)
+                    .append("</td><td class=\"mono\">").append(esc(hShort))
+                    .append("</td><td>").append(JsonCodec.getLong(b, "txCount", 0L))
+                    .append("</td><td class=\"sub\">").append(esc(timeStr)).append("</td></tr>");
+        }
+
+        List<String> targets = engine.getBootstrapTargets();
+        List<String> rejected = engine.getRejectedTargets();
+        String bootLine = targets.isEmpty() ? "Ninguno configurado" : esc(String.join(", ", targets));
+        String rejHtml = rejected.isEmpty() ? "" : "<div class=\"warn\">Rechazado: " + esc(String.join(" | ", rejected)) + "</div>";
+
+        String modeText = "full".equals(mode.effectiveMode) ? "COMPLETO" : "LIGERO";
         return "<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                + "<meta http-equiv=\"refresh\" content=\"10\"><title>Mi-Chain Android</title>"
-                + "<style>:root{color-scheme:dark}body{margin:0;font-family:system-ui,sans-serif;background:#0b1120;color:#e2e8f0}"
-                + ".w{max-width:720px;margin:0 auto;padding:18px}.g{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin:14px 0}"
+                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.1</title>"
+                + "<style>:root{color-scheme:dark}*{box-sizing:border-box}"
+                + "body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;font-size:15px;line-height:1.4}"
+                + ".w{max-width:680px;margin:0 auto;padding:16px 14px 30px}"
+                + "h1{margin:0 0 4px;font-size:1.35rem}h2{margin:0 0 8px;font-size:1rem;color:#cbd5e1}"
+                + ".lead{margin:0 0 14px;font-size:.86rem;color:#94a3b8}"
+                + ".g{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-bottom:12px}"
                 + ".c{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px}"
-                + ".k{font-size:.75rem;color:#94a3b8;text-transform:uppercase}.v{font-size:1.1rem;font-weight:600;margin-top:4px}"
-                + "table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px;border-bottom:1px solid #334155}"
-                + ".btn{padding:5px 10px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;font-size:.85rem}"
-                + ".muted{color:#64748b}</style></head><body><div class=\"w\">"
+                + ".sec{background:#1e293b;border:1px solid #334155;border-radius:10px;padding:12px;margin-bottom:12px;overflow-x:auto}"
+                + ".k{font-size:.72rem;color:#94a3b8;text-transform:uppercase;letter-spacing:.04em}"
+                + ".v{font-size:1.05rem;font-weight:700;margin-top:3px;color:#f8fafc}"
+                + ".sub{font-size:.78rem;color:#94a3b8;margin-top:2px}"
+                + ".mono{font-family:ui-monospace,Consolas,monospace;font-size:.82rem}"
+                + ".warn{margin-top:8px;padding:8px;border-radius:6px;background:#451a03;color:#fed7aa;font-size:.82rem}"
+                + ".tip{font-size:.8rem;color:#94a3b8;margin-top:8px}"
+                + "table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 6px;border-bottom:1px solid #334155}"
+                + "th{font-size:.72rem;text-transform:uppercase;color:#94a3b8}tr:last-child td{border-bottom:none}"
+                + ".btn{display:inline-block;padding:6px 12px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;font-size:.84rem;font-weight:600}"
+                + ".muted{color:#64748b;font-size:.86rem}</style></head><body><div class=\"w\">"
                 + "<h1>Mi-Chain &middot; Nodo Android</h1>"
+                + "<p class=\"lead\">v1.0.1 &middot; VPN DNS .chain &middot; actualizacion cada 5s</p>"
                 + "<div class=\"g\">"
-                + "<div class=\"c\"><div class=\"k\">Modo</div><div class=\"v\">" + esc(mode.effectiveMode.toUpperCase()) + "</div></div>"
-                + "<div class=\"c\"><div class=\"k\">Peers</div><div class=\"v\">" + esc(String.valueOf(st.get("peerCount"))) + "</div></div>"
-                + "<div class=\"c\"><div class=\"k\">Altura</div><div class=\"v\">Bloque #" + esc(String.valueOf(st.get("chainHeight"))) + "</div></div>"
-                + "<div class=\"c\"><div class=\"k\">Saldo</div><div class=\"v\">" + esc(String.valueOf(st.get("balance"))) + " tokens</div></div>"
-                + "</div><div class=\"c\"><table><thead><tr><th>Dominio</th><th>Bloque</th><th>Ver</th></tr></thead><tbody>"
-                + rows + "</tbody></table></div>"
-                + "<p class=\"muted\">Node ID: " + esc(engine.wallet.nodeId) + " | Solo lectura, CSP estricta sin JS.</p>"
+                + "<div class=\"c\"><div class=\"k\">Modo</div><div class=\"v\">" + esc(modeText) + "</div><div class=\"sub\">" + esc(mode.reason) + "</div></div>"
+                + "<div class=\"c\"><div class=\"k\">Peers</div><div class=\"v\">" + esc(String.valueOf(st.get("peerCount"))) + "</div><div class=\"sub\">Red P2P</div></div>"
+                + "<div class=\"c\"><div class=\"k\">Cadena</div><div class=\"v\">Bloque #" + esc(String.valueOf(st.get("chainHeight"))) + "</div><div class=\"sub\">Proximo: #" + nextIdx + "</div></div>"
+                + "<div class=\"c\"><div class=\"k\">Saldo</div><div class=\"v\">" + esc(String.valueOf(st.get("balance"))) + " tokens</div><div class=\"sub\">2 tokens/bloque</div></div>"
+                + "<div class=\"c\"><div class=\"k\">Cadencia</div><div class=\"v\">" + esc(intervalLabel) + "</div><div class=\"sub\">Proximo bloque: " + esc(countdown) + "</div></div>"
+                + "<div class=\"c\"><div class=\"k\">Mineria</div><div class=\"v\">" + esc(miningLabel) + "</div><div class=\"sub\">Nonce: " + JsonCodec.getLong(st, "miningNonce", 0L) + "</div></div>"
+                + "</div>"
+                + "<div class=\"sec\"><h2>Conexion P2P</h2>"
+                + "<div class=\"sub\">Bootstrap: <span class=\"mono\">" + bootLine + "</span></div>"
+                + "<div class=\"sub\">Estado: <span class=\"mono\">" + esc(String.valueOf(st.get("lastEvent"))) + "</span></div>"
+                + rejHtml
+                + "<div class=\"tip\">Nota: si el navegador no abre http://web.chain, desactiva <strong>DNS privado</strong> en Ajustes &rarr; Red de Android.</div>"
+                + "</div>"
+                + "<div class=\"sec\"><h2>Enlaces .chain verificados (" + pub.size() + ")</h2>"
+                + "<table><thead><tr><th>Dominio</th><th>Bloque</th><th>Visor</th></tr></thead><tbody>"
+                + domainRows + "</tbody></table></div>"
+                + "<div class=\"sec\"><h2>Secuencia de bloques recientes</h2>"
+                + "<table><thead><tr><th>#</th><th>Hash</th><th>Tx</th><th>Hora</th></tr></thead><tbody>"
+                + blkRows + "</tbody></table></div>"
+                + "<p class=\"muted\">Node ID: <span class=\"mono\">" + esc(engine.wallet.nodeId) + "</span> &middot; Solo lectura, CSP estricta sin JS.</p>"
                 + "</div></body></html>";
     }
 

@@ -98,6 +98,8 @@ const ALLOWED_MESSAGE_TYPES = Object.freeze(new Set([
   'HEADERS',
   'RESOLVE_NAME',
   'NAME_PROOF',
+  'GET_PUBLIC_NAMES',
+  'PUBLIC_NAMES',
   'RELAY_SEND',
   'RELAY_ACK',
   'RELAY_DELIVER',
@@ -3145,6 +3147,72 @@ class P2PNode extends EventEmitter {
         };
         if (requestId) out.requestId = requestId;
         this._sendResponseWithLatency(peer, 'NAME_PROOF', out);
+        return;
+      }
+
+      case 'GET_PUBLIC_NAMES': {
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : null;
+        if (this.operationMode === 'light') {
+          const errOut = {
+            errorType: 'LIGHT_NODE_NO_FULL_CHAIN',
+            reason: 'LIGHT_NODE_NO_FULL_CHAIN',
+            message: 'Light node does not serve public domain directory',
+          };
+          if (requestId) errOut.requestId = requestId;
+          this.sendToPeer(peer, 'ERROR', errOut);
+          return;
+        }
+        const limit = Number.isInteger(payload.limit) && payload.limit > 0
+          ? Math.min(payload.limit, 200)
+          : 100;
+        const registry = typeof this.blockchain.getNameRegistry === 'function'
+          ? this.blockchain.getNameRegistry()
+          : {};
+        const maxBytes = Math.max(4096, Math.floor(this.maxPayloadBytes * 0.8));
+        const entries = [];
+        let runningBytes = 128;
+
+        for (const key of Object.keys(registry).sort()) {
+          if (entries.length >= limit) break;
+          const record = registry[key];
+          if (!record || !isValidVirtualName(key)) continue;
+          const block = this.blockchain.chain[record.blockIndex];
+          const tx = block && Array.isArray(block.transactions)
+            ? block.transactions.find((t) => t && t.id === record.txId)
+            : null;
+          if (!block || !tx) continue;
+          const txJson = typeof tx.toJSON === 'function' ? tx.toJSON() : tx;
+          const txData = txJson && txJson.data;
+          if (!txData || txData.isPublic !== true || typeof txData.publicReadKey !== 'string') {
+            continue;
+          }
+          const mp = computeMerkleProof(block.transactions, record.txId);
+          if (!mp) continue;
+          const entry = {
+            name: key,
+            blockIndex: record.blockIndex,
+            txIndex: mp.txIndex,
+            tx: txJson,
+            merkleProof: mp.proof,
+          };
+          const itemBytes = Buffer.byteLength(JSON.stringify(entry), 'utf8') + 2;
+          if (entries.length > 0 && runningBytes + itemBytes > maxBytes) {
+            break;
+          }
+          entries.push(entry);
+          runningBytes += itemBytes;
+        }
+
+        const out = {
+          entries,
+          tipHeight: this._getChainHeight(),
+        };
+        if (requestId) out.requestId = requestId;
+        this._sendResponseWithLatency(peer, 'PUBLIC_NAMES', out);
+        return;
+      }
+
+      case 'PUBLIC_NAMES': {
         return;
       }
 

@@ -1,6 +1,11 @@
 package chain.mi.node.core;
 
+import java.io.File;
+import java.io.FileOutputStream;
 import java.math.BigInteger;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -12,8 +17,8 @@ import java.util.regex.Pattern;
 
 /**
  * Core blockchain model, header v2 PoW hashing, Merkle proof verification,
- * mining (2 tokens / 20 min default), and bounded LRU/TTL manifest+chunk cache.
- * Matches blockchain.js and storage.js wire schemas identically.
+ * mining (2 tokens / 20 min default) with live telemetry, disk persistence,
+ * and bounded LRU/TTL manifest+chunk cache.
  */
 public final class ChainCore {
     public static final String PROTOCOL_VERSION = "p2p-chain/1";
@@ -46,6 +51,12 @@ public final class ChainCore {
     private final LinkedHashMap<String, CacheEntry> chunkCache = new LinkedHashMap<>(64, 0.75f, true);
     private int chunkCacheBytes = 0;
 
+    // Live mining telemetry (read by UI & portal)
+    public volatile boolean currentlyHashing = false;
+    public volatile long currentMiningIndex = 0L;
+    public volatile long currentMiningNonce = 0L;
+    public volatile long currentHashRateHps = 0L;
+
     private static final class CacheEntry {
         final byte[] data;
         final long storedAt;
@@ -64,6 +75,24 @@ public final class ChainCore {
         this.genesisHash = JsonCodec.getString(genesisBlock, "hash", ZERO_HASH);
         this.fullChain.add(genesisBlock);
         this.headers.add(extractHeader(genesisBlock));
+    }
+
+    public static String formatDurationMs(long ms) {
+        long safe = Math.max(0L, ms);
+        if (safe == 0L) return "listo ahora";
+        long totalSec = (safe + 999L) / 1000L;
+        long hrs = totalSec / 3600L;
+        long mins = (totalSec % 3600L) / 60L;
+        long secs = totalSec % 60L;
+        if (hrs > 0L) return hrs + "h " + mins + "m";
+        if (mins > 0L) return mins + "m " + secs + "s";
+        return secs + "s";
+    }
+
+    public static String formatIntervalLabel(long ms) {
+        if (ms <= 0L) return "sin espera";
+        if (ms % 60_000L == 0L) return (ms / 60_000L) + " min";
+        return formatDurationMs(ms);
     }
 
     public static Map<String, Object> buildGenesisBlock() {
@@ -218,7 +247,7 @@ public final class ChainCore {
 
     public static String calculateBlockHash(Map<String, Object> block) {
         long index = JsonCodec.getLong(block, "index", 0L);
-        long ver = JsonCodec.getLong(block, "headerVersion", index == 0 ? 1L : 1L);
+        long ver = JsonCodec.getLong(block, "headerVersion", 1L);
         if (index > 0 && ver == 2L) {
             return calculateHeaderHashV2(block);
         }
@@ -289,6 +318,24 @@ public final class ChainCore {
         long lastTs = JsonCodec.getLong(getLatestHeader(), "timestamp", 0L);
         long due = lastTs + minBlockIntervalMs;
         return Math.max(0L, due - nowMs);
+    }
+
+    public synchronized List<Map<String, Object>> getRecentBlocksSummary(int limit) {
+        int max = Math.max(1, limit);
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (int i = headers.size() - 1; i >= 0 && out.size() < max; i--) {
+            Map<String, Object> h = headers.get(i);
+            Map<String, Object> row = JsonCodec.obj();
+            row.put("index", JsonCodec.getLong(h, "index", i));
+            row.put("hash", JsonCodec.getString(h, "hash", ""));
+            row.put("txCount", JsonCodec.getLong(h, "txCount", 0L));
+            row.put("difficulty", JsonCodec.getLong(h, "difficulty", 0L));
+            row.put("timestamp", JsonCodec.getLong(h, "timestamp", 0L));
+            row.put("nonce", JsonCodec.getLong(h, "nonce", 0L));
+            row.put("headerVersion", JsonCodec.getLong(h, "headerVersion", 1L));
+            out.add(row);
+        }
+        return out;
     }
 
     public synchronized boolean validateNextHeader(Map<String, Object> hdr, Map<String, Object> prev) {
@@ -509,8 +556,8 @@ public final class ChainCore {
     }
 
     /**
-     * Mines a valid headerVersion=2 PoW block containing the 2-token REWARD tx plus mempool txs.
-     * Respects shouldStop immediately when battery/network mode drops out of full mode.
+     * Mines a valid headerVersion=2 PoW block containing the 2-token REWARD tx.
+     * Exposes live nonce / hash-rate telemetry and stops immediately when shouldStop is set.
      */
     public Map<String, Object> mineNextBlock(String minerAddress, AtomicBoolean shouldStop) {
         long index;
@@ -538,28 +585,43 @@ public final class ChainCore {
         block.put("difficulty", (long) difficulty);
         block.put("merkleRoot", merkleRoot);
 
+        currentlyHashing = true;
+        currentMiningIndex = index;
+        currentMiningNonce = 0L;
+        currentHashRateHps = 0L;
+        long startNs = System.nanoTime();
         long nonce = 0L;
-        while (!shouldStop.get()) {
-            block.put("nonce", nonce);
-            String hash = calculateHeaderHashV2(block);
-            if (hash.startsWith(prefix)) {
-                block.put("hash", hash);
-                synchronized (this) {
-                    if (fullChain.size() != index) {
-                        return null; // Chain advanced while mining.
+        try {
+            while (!shouldStop.get()) {
+                block.put("nonce", nonce);
+                String hash = calculateHeaderHashV2(block);
+                if (hash.startsWith(prefix)) {
+                    block.put("hash", hash);
+                    long elapsedNs = Math.max(1L, System.nanoTime() - startNs);
+                    currentHashRateHps = (long) (((nonce + 1L) * 1e9) / elapsedNs);
+                    currentMiningNonce = nonce;
+                    synchronized (this) {
+                        if (fullChain.size() != index) {
+                            return null;
+                        }
+                        if (!addBlock(block)) {
+                            return null;
+                        }
                     }
-                    if (!addBlock(block)) {
-                        return null;
-                    }
+                    return block;
                 }
-                return block;
+                nonce++;
+                if ((nonce & 0x3FFL) == 0L) {
+                    currentMiningNonce = nonce;
+                    long elapsedNs = Math.max(1L, System.nanoTime() - startNs);
+                    currentHashRateHps = (long) ((nonce * 1e9) / elapsedNs);
+                    Thread.yield();
+                }
             }
-            nonce++;
-            if ((nonce & 0x3FFF) == 0L) {
-                Thread.yield();
-            }
+            return null;
+        } finally {
+            currentlyHashing = false;
         }
-        return null;
     }
 
     private static Map<String, Object> buildRewardTx(String minerAddress, double amount, long nonce, long timestamp) {
@@ -581,6 +643,94 @@ public final class ChainCore {
         tx.put("signature", null);
         tx.put("id", calculateTxId(tx));
         return tx;
+    }
+
+    public synchronized void saveToDirectory(File dir) {
+        if (dir == null) return;
+        try {
+            if (!dir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+            }
+            Map<String, Object> hdrDoc = JsonCodec.obj();
+            hdrDoc.put("networkId", networkId);
+            hdrDoc.put("headers", new ArrayList<Object>(headers));
+            writeAtomic(new File(dir, "headers.json"), JsonCodec.stringify(hdrDoc));
+
+            Map<String, Object> chainDoc = JsonCodec.obj();
+            chainDoc.put("networkId", networkId);
+            chainDoc.put("chain", new ArrayList<Object>(fullChain));
+            writeAtomic(new File(dir, "chain.json"), JsonCodec.stringify(chainDoc));
+
+            Map<String, Object> namesDoc = JsonCodec.obj();
+            namesDoc.put("names", new ArrayList<Object>(listPublicDomains()));
+            writeAtomic(new File(dir, "public-names.json"), JsonCodec.stringify(namesDoc));
+        } catch (Exception ignored) {
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    public synchronized void loadFromDirectory(File dir) {
+        if (dir == null || !dir.isDirectory()) return;
+        try {
+            File chainFile = new File(dir, "chain.json");
+            if (chainFile.isFile()) {
+                String raw = new String(Files.readAllBytes(chainFile.toPath()), StandardCharsets.UTF_8);
+                Map<String, Object> doc = JsonCodec.parseObject(raw);
+                List<Object> list = JsonCodec.getList(doc, "chain");
+                if (list != null && list.size() > 1) {
+                    List<Map<String, Object>> candidate = new ArrayList<>(list.size());
+                    for (Object o : list) if (o instanceof Map) candidate.add((Map<String, Object>) o);
+                    replaceChain(candidate);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            File hdrFile = new File(dir, "headers.json");
+            if (hdrFile.isFile()) {
+                String raw = new String(Files.readAllBytes(hdrFile.toPath()), StandardCharsets.UTF_8);
+                Map<String, Object> doc = JsonCodec.parseObject(raw);
+                List<Object> list = JsonCodec.getList(doc, "headers");
+                if (list != null && list.size() > headers.size()) {
+                    List<Map<String, Object>> candidate = new ArrayList<>(list.size());
+                    for (Object o : list) if (o instanceof Map) candidate.add((Map<String, Object>) o);
+                    replaceHeaders(candidate);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            File namesFile = new File(dir, "public-names.json");
+            if (namesFile.isFile()) {
+                String raw = new String(Files.readAllBytes(namesFile.toPath()), StandardCharsets.UTF_8);
+                Map<String, Object> doc = JsonCodec.parseObject(raw);
+                List<Object> list = JsonCodec.getList(doc, "names");
+                if (list != null) {
+                    for (Object o : list) {
+                        if (!(o instanceof Map)) continue;
+                        Map<String, Object> rec = (Map<String, Object>) o;
+                        String n = JsonCodec.getString(rec, "name", null);
+                        if (n != null && isValidVirtualName(n) && !names.containsKey(n.toLowerCase())) {
+                            names.put(n.toLowerCase(), rec);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static void writeAtomic(File target, String content) throws Exception {
+        File tmp = new File(target.getParentFile(), target.getName() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(content.getBytes(StandardCharsets.UTF_8));
+        }
+        try {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (Exception fallback) {
+            Files.move(tmp.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        }
     }
 
     public synchronized void putManifest(String contentHash, Map<String, Object> manifest) {

@@ -41,16 +41,13 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Local VpnService (no root):
- * - Intercepts ONLY DNS (10.255.255.2/32) and the virtual .chain gateway IP (10.255.255.10/32).
- * - Normal internet traffic never passes through the VPN tunnel.
- * - *.chain DNS queries resolve against the embedded hybrid P2P node (Merkle-verified) and return 10.255.255.10.
- * - Non-.chain DNS queries forward via a protect()'d UDP socket to upstream DNS (1.1.1.1 / 8.8.8.8).
- * - Tracks live battery charging + Wi-Fi/cellular transport to switch automatically between Light and Full/Miner mode.
+ * Local VpnService (no root) with persistent chain/header/name storage,
+ * live ACTION_RECONNECT config reload, and charging/Wi-Fi hybrid switching.
  */
 public final class MiChainVpnService extends VpnService {
     public static final String ACTION_START = "chain.mi.node.ACTION_START";
     public static final String ACTION_STOP = "chain.mi.node.ACTION_STOP";
+    public static final String ACTION_RECONNECT = "chain.mi.node.ACTION_RECONNECT";
     public static final String PREFS_NAME = "mi_chain_prefs";
     public static final String KEY_BOOTSTRAP = "bootstrap";
     public static final String KEY_LOCAL_MODE = "local_mode";
@@ -77,6 +74,7 @@ public final class MiChainVpnService extends VpnService {
     private volatile LocalGatewayServer gateway;
     private volatile TunTcpBridge tcpBridge;
     private ExecutorService dnsPool;
+    private ExecutorService persistPool;
     private Thread tunReaderThread;
     private BroadcastReceiver batteryReceiver;
     private ConnectivityManager.NetworkCallback networkCallback;
@@ -85,13 +83,20 @@ public final class MiChainVpnService extends VpnService {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        if (intent != null && ACTION_STOP.equals(intent.getAction())) {
+        String action = intent != null ? intent.getAction() : ACTION_START;
+        if (ACTION_STOP.equals(action)) {
             stopAll();
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (ACTION_RECONNECT.equals(action) && isRunning && engine != null) {
+            applyPrefsToRunningEngine();
+            return START_STICKY;
+        }
         if (!isRunning) {
             startAll();
+        } else if (engine != null) {
+            applyPrefsToRunningEngine();
         }
         return START_STICKY;
     }
@@ -102,10 +107,31 @@ public final class MiChainVpnService extends VpnService {
         super.onDestroy();
     }
 
+    private void applyPrefsToRunningEngine() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String bootstrap = prefs.getString(KEY_BOOTSTRAP, "");
+        boolean localMode = prefs.getBoolean(KEY_LOCAL_MODE, false);
+        String hybridMode = prefs.getString(KEY_HYBRID_MODE, HybridModePolicy.MODE_AUTO);
+        JoinToken joined;
+        try {
+            joined = JoinToken.parse(bootstrap);
+        } catch (Exception ignored) {
+            joined = JoinToken.parse("");
+        }
+        P2PNodeEngine eng = this.engine;
+        if (eng == null) return;
+        eng.setLocalMode(localMode);
+        eng.setBootstrapTargets(joined.peers);
+        eng.updateHybridState(HybridModePolicy.PROFILE_MOBILE, hybridMode, detectCharging(), detectNetworkType());
+        eng.triggerReconnectNow();
+        refreshStatus();
+    }
+
     private void startAll() {
         stopping.set(false);
         isRunning = true;
         dnsIpInt = TunPacketCodec.parseIpv4Int(TUN_DNS_IP);
+        persistPool = Executors.newSingleThreadExecutor();
 
         createNotificationChannel();
         startForegroundCompat(buildNotification("Iniciando nodo Mi-Chain..."));
@@ -115,7 +141,8 @@ public final class MiChainVpnService extends VpnService {
         boolean localMode = prefs.getBoolean(KEY_LOCAL_MODE, false);
         String hybridMode = prefs.getString(KEY_HYBRID_MODE, HybridModePolicy.MODE_AUTO);
 
-        Wallet wallet = Wallet.loadOrCreate(new File(getFilesDir(), "wallet.json"));
+        File dataDir = getFilesDir();
+        Wallet wallet = Wallet.loadOrCreate(new File(dataDir, "wallet.json"));
         activeWallet = wallet;
 
         JoinToken joined;
@@ -130,10 +157,17 @@ public final class MiChainVpnService extends VpnService {
                 ChainCore.DEFAULT_DIFFICULTY,
                 ChainCore.DEFAULT_BLOCK_INTERVAL_MS
         );
+        chain.loadFromDirectory(dataDir);
 
         engine = new P2PNodeEngine(wallet, chain, this::protectSocket, localMode);
         engine.setBootstrapTargets(joined.peers);
         engine.setStatusListener(this::refreshStatus);
+        engine.setPersistListener(() -> {
+            ExecutorService pp = persistPool;
+            if (pp != null && !pp.isShutdown()) {
+                pp.execute(() -> chain.saveToDirectory(dataDir));
+            }
+        });
         engine.updateHybridState(HybridModePolicy.PROFILE_MOBILE, hybridMode, detectCharging(), detectNetworkType());
 
         gateway = new LocalGatewayServer(engine, 4001);
@@ -252,9 +286,6 @@ public final class MiChainVpnService extends VpnService {
                     + " block=" + rec.get("blockIndex")
                     + " public=" + Boolean.TRUE.equals(rec.get("isPublic"));
             return DnsCodec.buildTxtResponse(q, txt, 15);
-        }
-        if (q.qtype == DnsCodec.TYPE_AAAA) {
-            return DnsCodec.buildNoDataResponse(q);
         }
         return DnsCodec.buildNoDataResponse(q);
     }
@@ -383,9 +414,9 @@ public final class MiChainVpnService extends VpnService {
         if (now - lastNotifUpdateMs >= 2_000L) {
             lastNotifUpdateMs = now;
             String modeLabel = eng.getModeStatus().miningAllowed ? "Completo + Minero" : "Ligero (.chain DNS)";
-            String text = modeLabel + " | Bloque #" + snap.get("chainHeight")
+            String text = modeLabel + " | #" + snap.get("chainHeight")
                     + " | Peers: " + snap.get("peerCount")
-                    + " | Saldo: " + snap.get("balance");
+                    + " | Sig: " + snap.get("nextBlockCountdown");
             NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
             if (nm != null) nm.notify(NOTIF_ID, buildNotification(text));
         }
@@ -418,8 +449,13 @@ public final class MiChainVpnService extends VpnService {
             dnsPool = null;
         }
         if (engine != null) {
+            engine.chain.saveToDirectory(getFilesDir());
             engine.stop();
             engine = null;
+        }
+        if (persistPool != null) {
+            persistPool.shutdownNow();
+            persistPool = null;
         }
         if (gateway != null) {
             gateway.stop();

@@ -28,15 +28,17 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import chain.mi.node.core.ChainCore;
 import chain.mi.node.core.HybridModePolicy;
 import chain.mi.node.core.Wallet;
 
 import java.io.File;
+import java.util.List;
 import java.util.Map;
 
 /**
- * Clean dark-themed control UI for Mi-Chain Android VPN + Hybrid P2P Node.
- * Built programmatically to keep dependencies and XML boilerplate at zero.
+ * Mobile control UI v1.0.1 showing live countdown timer, mining sequence,
+ * P2P bootstrap diagnostics, direct .chain opener, and Android Private DNS guidance.
  */
 public final class MainActivity extends Activity {
     private static final int REQ_VPN = 101;
@@ -45,9 +47,12 @@ public final class MainActivity extends Activity {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private TextView statusText;
     private TextView statsText;
+    private TextView diagText;
+    private TextView blocksText;
     private TextView walletText;
     private TextView privateKeyText;
     private EditText bootstrapInput;
+    private EditText domainInput;
     private CheckBox localModeCheck;
     private RadioButton modeAuto;
     private RadioButton modeLight;
@@ -59,7 +64,7 @@ public final class MainActivity extends Activity {
         @Override
         public void run() {
             renderStatus();
-            handler.postDelayed(this, 2000L);
+            handler.postDelayed(this, 1000L);
         }
     };
 
@@ -91,7 +96,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == REQ_VPN && resultCode == RESULT_OK) {
-            launchVpnService();
+            launchVpnService(MiChainVpnService.ACTION_START);
         }
     }
 
@@ -102,15 +107,13 @@ public final class MainActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         int pad = dp(18);
-        root.setPadding(pad, dp(28), pad, dp(32));
+        root.setPadding(pad, dp(26), pad, dp(34));
         scroll.addView(root);
 
-        TextView title = label("Mi-Chain · Nodo & VPN .chain", 22, "#f8fafc", true);
-        root.addView(title);
-        root.addView(label("DNS local sin root · Modo ligero en datos · Minero cargando en Wi-Fi",
-                13, "#94a3b8", false));
+        root.addView(label("Mi-Chain · Nodo & VPN .chain", 22, "#f8fafc", true));
+        root.addView(label("v1.0.1 · DNS local sin root · 2 tokens / 20 min", 13, "#94a3b8", false));
 
-        // Status card
+        // Status & mining countdown card
         LinearLayout statusCard = card();
         statusText = label("Estado: Detenido", 16, "#f8fafc", true);
         statsText = label("Sin datos todavia", 13, "#cbd5e1", false);
@@ -119,19 +122,57 @@ public final class MainActivity extends Activity {
         statusCard.addView(statsText);
         root.addView(statusCard);
 
+        // Diagnostics + block sequence card
+        LinearLayout diagCard = card();
+        diagCard.addView(label("DIAGNOSTICO P2P Y SECUENCIA DE BLOQUES", 11, "#94a3b8", true));
+        diagText = label("Sin bootstrap configurado", 12, "#fde68a", false);
+        diagText.setTypeface(Typeface.MONOSPACE);
+        diagCard.addView(diagText);
+        blocksText = label("Bloques: #0 Genesis", 12, "#cbd5e1", false);
+        blocksText.setTypeface(Typeface.MONOSPACE);
+        diagCard.addView(blocksText);
+        root.addView(diagCard);
+
+        // Open .chain domain directly
+        LinearLayout openCard = card();
+        openCard.addView(label("ABRIR ENLACE .CHAIN EN EL NAVEGADOR", 11, "#94a3b8", true));
+        domainInput = new EditText(this);
+        domainInput.setText("web.chain");
+        domainInput.setHint("web.chain");
+        domainInput.setHintTextColor(Color.parseColor("#64748b"));
+        domainInput.setTextColor(Color.parseColor("#f8fafc"));
+        domainInput.setTextSize(14);
+        domainInput.setSingleLine(true);
+        openCard.addView(domainInput);
+
+        Button openChainBtn = button("Abrir http://dominio.chain", "#0284c7");
+        openChainBtn.setOnClickListener(v -> {
+            String d = domainInput.getText().toString().trim().toLowerCase()
+                    .replace("https://", "").replace("http://", "");
+            if (d.isEmpty()) d = "web.chain";
+            if (!d.contains(".")) d = d + ".chain";
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://" + d + "/")));
+        });
+        openCard.addView(openChainBtn);
+        openCard.addView(label("Importante: desactiva 'DNS privado' en Ajustes -> Red de Android para que Chrome/Firefox usen .chain.",
+                11, "#94a3b8", false));
+        root.addView(openCard);
+
         // Config card
         LinearLayout cfgCard = card();
         cfgCard.addView(label("NODO BOOTSTRAP O TOKEN chain://", 11, "#94a3b8", true));
         bootstrapInput = new EditText(this);
-        bootstrapInput.setHint("wss://tu-relay o chain://... (o ws://100.x.x.x:3001 con Tailscale)");
+        bootstrapInput.setHint("wss://tu-relay, chain://... o ws://IP_PC:3001");
         bootstrapInput.setHintTextColor(Color.parseColor("#64748b"));
         bootstrapInput.setTextColor(Color.parseColor("#f8fafc"));
         bootstrapInput.setTextSize(13);
         bootstrapInput.setSingleLine(true);
         cfgCard.addView(bootstrapInput);
+        cfgCard.addView(label("127.0.0.1:3001 NO recibe conexiones del movil. En tu PC usa --host 0.0.0.0 (Wi-Fi) o Tailscale/VPS.",
+                11, "#94a3b8", false));
 
         localModeCheck = new CheckBox(this);
-        localModeCheck.setText("Permitir IPs privadas/Tailscale y ws:// (modo local)");
+        localModeCheck.setText("Permitir IPs privadas/Wi-Fi/Tailscale y ws:// (modo local)");
         localModeCheck.setTextColor(Color.parseColor("#cbd5e1"));
         localModeCheck.setTextSize(13);
         cfgCard.addView(localModeCheck);
@@ -139,8 +180,8 @@ public final class MainActivity extends Activity {
         cfgCard.addView(label("MODO HIBRIDO", 11, "#94a3b8", true));
         RadioGroup rg = new RadioGroup(this);
         modeAuto = radio("Auto (Ligero en bateria/datos, Minero cargando + Wi-Fi)");
-        modeLight = radio("Solo Ligero (ahorro bateria/datos + DNS .chain)");
-        modeFull = radio("Forzar Completo / Minero");
+        modeLight = radio("Solo Ligero (DNS .chain + bajo consumo)");
+        modeFull = radio("Forzar Completo / Minero (mina ahora aunque no haya peers)");
         rg.addView(modeAuto);
         rg.addView(modeLight);
         rg.addView(modeFull);
@@ -148,7 +189,7 @@ public final class MainActivity extends Activity {
         root.addView(cfgCard);
 
         // Action buttons
-        Button startBtn = button("Conectar VPN + Nodo", "#2563eb");
+        Button startBtn = button("Conectar / Aplicar y Reconectar", "#2563eb");
         startBtn.setOnClickListener(v -> onStartClicked());
         root.addView(startBtn);
 
@@ -203,22 +244,26 @@ public final class MainActivity extends Activity {
 
     private void onStartClicked() {
         savePrefs();
+        if (MiChainVpnService.isRunning) {
+            launchVpnService(MiChainVpnService.ACTION_RECONNECT);
+            toast("Aplicando configuracion y reconectando...");
+            return;
+        }
         Intent prep = VpnService.prepare(this);
         if (prep != null) {
             startActivityForResult(prep, REQ_VPN);
         } else {
-            launchVpnService();
+            launchVpnService(MiChainVpnService.ACTION_START);
         }
     }
 
-    private void launchVpnService() {
-        Intent start = new Intent(this, MiChainVpnService.class).setAction(MiChainVpnService.ACTION_START);
+    private void launchVpnService(String action) {
+        Intent start = new Intent(this, MiChainVpnService.class).setAction(action);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(start);
         } else {
             startService(start);
         }
-        toast("Iniciando VPN + nodo Mi-Chain...");
     }
 
     private void loadPrefs() {
@@ -246,25 +291,63 @@ public final class MainActivity extends Activity {
         if (!MiChainVpnService.isRunning || MiChainVpnService.activeSnapshot == null) {
             statusText.setText("Estado: Detenido");
             statusText.setTextColor(Color.parseColor("#94a3b8"));
-            statsText.setText("Pulsa 'Conectar VPN + Nodo' para resolver http://*.chain y participar en la red.");
+            statsText.setText("Pulsa 'Conectar / Aplicar y Reconectar' para iniciar el nodo y resolver http://*.chain.");
+            diagText.setText("Sin conexion activa.");
+            blocksText.setText("Secuencia: esperando inicio.");
             return;
         }
         Map<String, Object> snap = MiChainVpnService.activeSnapshot;
         Map<String, Object> mode = (Map<String, Object>) snap.get("mode");
-        String eff = mode != null ? String.valueOf(mode.get("effectiveMode")) : "?";
-        String reason = mode != null ? String.valueOf(mode.get("reason")) : "";
         boolean mining = mode != null && Boolean.TRUE.equals(mode.get("miningAllowed"));
+        String reason = mode != null ? String.valueOf(mode.get("reason")) : "";
+        String mState = String.valueOf(snap.get("miningState"));
+        String countdown = String.valueOf(snap.get("nextBlockCountdown"));
+        String intervalLabel = String.valueOf(snap.get("blockIntervalLabel"));
 
-        statusText.setText(mining ? "Activo · MODO COMPLETO + MINERO" : "Activo · MODO LIGERO (.chain DNS)");
+        // Recompute smooth countdown client-side from latest block timestamp
+        List<Object> recents = (List<Object>) snap.get("recentBlocks");
+        if (recents != null && !recents.isEmpty() && recents.get(0) instanceof Map) {
+            Map<String, Object> latest = (Map<String, Object>) recents.get(0);
+            long idx = latest.get("index") instanceof Number ? ((Number) latest.get("index")).longValue() : 0L;
+            long ts = latest.get("timestamp") instanceof Number ? ((Number) latest.get("timestamp")).longValue() : 0L;
+            long interval = snap.get("blockIntervalMs") instanceof Number ? ((Number) snap.get("blockIntervalMs")).longValue() : ChainCore.DEFAULT_BLOCK_INTERVAL_MS;
+            if (idx >= 1L && interval > 0L) {
+                long rem = Math.max(0L, (ts + interval) - System.currentTimeMillis());
+                countdown = ChainCore.formatDurationMs(rem);
+            }
+        }
+
+        statusText.setText(mining ? "Activo · COMPLETO + MINERO" : "Activo · MODO LIGERO (.chain DNS)");
         statusText.setTextColor(Color.parseColor(mining ? "#4ade80" : "#38bdf8"));
         statsText.setText(
-                "Motivo:   " + reason + "\n"
-                        + "Peers:    " + snap.get("peerCount") + "\n"
-                        + "Bloque:   #" + snap.get("chainHeight") + " (minados: " + snap.get("blocksMined") + ")\n"
-                        + "Saldo:    " + snap.get("balance") + " tokens\n"
-                        + "Evento:   " + snap.get("lastEvent") + "\n"
-                        + "Gateway:  http://127.0.0.1:" + MiChainVpnService.activeGatewayPort + "/"
+                "Motivo:    " + reason + "\n"
+                        + "Peers:     " + snap.get("peerCount") + " | Enlaces .chain: " + snap.get("publicDomainCount") + "\n"
+                        + "Cadena:    Bloque #" + snap.get("chainHeight") + " (minados: " + snap.get("blocksMined") + ")\n"
+                        + "Saldo:     " + snap.get("balance") + " tokens (2/bloque)\n"
+                        + "Cadencia:  " + intervalLabel + " | Prox #" + snap.get("nextBlockIndex") + ": " + countdown + "\n"
+                        + "Mineria:   " + mState + " (nonce=" + snap.get("miningNonce") + ", " + snap.get("hashRateHps") + " H/s)"
         );
+
+        StringBuilder d = new StringBuilder();
+        d.append("Evento: ").append(snap.get("lastEvent"));
+        List<Object> rej = (List<Object>) snap.get("rejectedTargets");
+        if (rej != null && !rej.isEmpty()) {
+            d.append("\nBloqueado: ").append(rej.get(0));
+        }
+        diagText.setText(d.toString());
+
+        StringBuilder bs = new StringBuilder("Secuencia de bloques:");
+        if (recents != null) {
+            for (Object o : recents) {
+                if (!(o instanceof Map)) continue;
+                Map<String, Object> b = (Map<String, Object>) o;
+                String h = String.valueOf(b.get("hash"));
+                if (h.length() > 12) h = h.substring(0, 12) + "..";
+                bs.append("\n  #").append(b.get("index")).append(" ").append(h)
+                        .append(" (tx=").append(b.get("txCount")).append(")");
+            }
+        }
+        blocksText.setText(bs.toString());
     }
 
     private void renderPrivateKey() {

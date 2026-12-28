@@ -6,7 +6,6 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,12 +17,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
- * Pure-Java hybrid P2P node speaking exact p2p-chain/1 protocol with Node.js peers:
- * - Signed ECDSA secp256k1 HELLO/HELLO_ACK with nodeId pinning
- * - GET_HEADERS / HEADERS (light mode) and GET_CHAIN / CHAIN + NEW_BLOCK + continuous mining (full mode)
- * - RESOLVE_NAME / NAME_PROOF with Merkle verification
- * - GET_MANIFEST / GET_CHUNK with SHA-256 verification and lowest-RTT peer selection + fallback
- * - Automatic reconnect with exponential backoff + live charging/Wi-Fi hybrid mode switching
+ * Pure-Java hybrid P2P node speaking exact p2p-chain/1 protocol with Node.js peers.
+ * v1.0.1 adds:
+ * - Explicit bootstrap validation diagnostics (never silently drops blocked ws:// or private IPs)
+ * - ERROR handling before handshake completion (surfaces GENESIS/DIFFICULTY/INTERVAL mismatches)
+ * - Automatic GET_PUBLIC_NAMES discovery with per-entry Merkle proof verification in Light mode
+ * - Live mining state/sequence telemetry and persistence callback hook
  */
 public final class P2PNodeEngine {
     public static final class PeerConn {
@@ -70,12 +69,17 @@ public final class P2PNodeEngine {
         void onStatusChanged();
     }
 
+    public interface PersistListener {
+        void onPersistNeeded();
+    }
+
     public final Wallet wallet;
     public final ChainCore chain;
     public final WsClient.SocketProtector socketProtector;
-    public final boolean localMode;
+    public volatile boolean localMode;
 
     private final List<String> bootstrapEndpoints = new CopyOnWriteArrayList<>();
+    private final List<String> rejectedTargets = new CopyOnWriteArrayList<>();
     private final Map<String, PeerConn> peers = new ConcurrentHashMap<>();
     private final Map<String, String> knownNodeKeys = new ConcurrentHashMap<>();
     private final Set<String> seenMsgIds = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -94,8 +98,11 @@ public final class P2PNodeEngine {
     private volatile Thread supervisorThread;
     private volatile Thread minerThread;
     private volatile StatusListener statusListener;
+    private volatile PersistListener persistListener;
     private volatile long blocksMinedCount = 0L;
-    private volatile String lastEvent = "Iniciando";
+    private volatile String miningState = "paused_light";
+    private volatile String lastEvent = "Sin bootstrap configurado";
+    private volatile long lastDialAttemptMs = 0L;
 
     public P2PNodeEngine(Wallet wallet, ChainCore chain, WsClient.SocketProtector socketProtector, boolean localMode) {
         this.wallet = wallet;
@@ -103,21 +110,66 @@ public final class P2PNodeEngine {
         this.socketProtector = socketProtector;
         this.localMode = localMode;
         this.modeStatus = HybridModePolicy.evaluate(profile, configuredMode, charging, networkType);
+        updateMiningStateLabel();
     }
 
     public void setStatusListener(StatusListener listener) {
         this.statusListener = listener;
     }
 
+    public void setPersistListener(PersistListener listener) {
+        this.persistListener = listener;
+    }
+
+    public void setLocalMode(boolean localMode) {
+        this.localMode = localMode;
+    }
+
     public void setBootstrapTargets(List<String> endpoints) {
         bootstrapEndpoints.clear();
+        rejectedTargets.clear();
         if (endpoints != null) {
             for (String ep : endpoints) {
-                if (ep != null && !ep.trim().isEmpty() && isAllowedEndpoint(ep.trim())) {
-                    bootstrapEndpoints.add(ep.trim());
+                if (ep == null || ep.trim().isEmpty()) continue;
+                String clean = ep.trim();
+                String problem = validateEndpointReason(clean);
+                if (problem == null) {
+                    if (!bootstrapEndpoints.contains(clean)) {
+                        bootstrapEndpoints.add(clean);
+                    }
+                } else {
+                    rejectedTargets.add(clean + " -> " + problem);
                 }
             }
         }
+        if (bootstrapEndpoints.isEmpty()) {
+            if (!rejectedTargets.isEmpty()) {
+                lastEvent = "Bootstrap rechazado: " + rejectedTargets.get(0);
+            } else {
+                lastEvent = "Sin nodo bootstrap configurado (pega wss://, chain:// o ws:// con modo local)";
+            }
+        } else {
+            lastEvent = "Bootstrap listo: " + bootstrapEndpoints.get(0);
+        }
+        notifyListener();
+    }
+
+    public void triggerReconnectNow() {
+        lastDialAttemptMs = 0L;
+        if (!running.get()) return;
+        for (PeerConn p : peers.values()) {
+            if (!p.client.isOpen()) peers.remove(p.endpoint);
+        }
+        new Thread(() -> {
+            for (String ep : bootstrapEndpoints) {
+                PeerConn ex = peers.get(ep);
+                if (ex == null || !ex.client.isOpen()) {
+                    dial(ep);
+                } else if (ex.handshaked) {
+                    requestSync(ex);
+                }
+            }
+        }, "mi-chain-reconnect").start();
     }
 
     public synchronized HybridModePolicy.Status updateHybridState(String newProfile, String newConfiguredMode,
@@ -133,9 +185,11 @@ public final class P2PNodeEngine {
 
         if (!next.miningAllowed) {
             miningStop.set(true);
+            miningState = "paused_light";
         } else if (running.get()) {
             ensureMinerRunning();
         }
+        updateMiningStateLabel();
         if (!prevEffective.equals(next.effectiveMode)) {
             lastEvent = "Modo -> " + next.effectiveMode + " (" + next.reason + ")";
             syncAllPeers();
@@ -150,7 +204,15 @@ public final class P2PNodeEngine {
 
     public void start() {
         if (!running.compareAndSet(false, true)) return;
-        lastEvent = "Conectando a la red P2P";
+        if (bootstrapEndpoints.isEmpty()) {
+            if (!rejectedTargets.isEmpty()) {
+                lastEvent = "Bootstrap rechazado: " + rejectedTargets.get(0);
+            } else {
+                lastEvent = "Sin nodo bootstrap configurado";
+            }
+        } else {
+            lastEvent = "Conectando a " + bootstrapEndpoints.get(0);
+        }
         supervisorThread = new Thread(this::supervisorLoop, "mi-chain-supervisor");
         supervisorThread.setDaemon(true);
         supervisorThread.start();
@@ -163,6 +225,7 @@ public final class P2PNodeEngine {
     public void stop() {
         if (!running.compareAndSet(true, false)) return;
         miningStop.set(true);
+        miningState = "stopped";
         lastEvent = "Detenido";
         for (PeerConn p : peers.values()) {
             p.client.close("Node stopping");
@@ -170,6 +233,7 @@ public final class P2PNodeEngine {
         peers.clear();
         if (supervisorThread != null) supervisorThread.interrupt();
         if (minerThread != null) minerThread.interrupt();
+        notifyPersist();
         notifyListener();
     }
 
@@ -184,23 +248,58 @@ public final class P2PNodeEngine {
         minerThread.start();
     }
 
+    private void updateMiningStateLabel() {
+        if (!running.get()) {
+            miningState = "stopped";
+            return;
+        }
+        if (!modeStatus.miningAllowed) {
+            miningState = "paused_light";
+            return;
+        }
+        if (chain.currentlyHashing) {
+            miningState = "hashing";
+            return;
+        }
+        if (chain.getMsUntilNextBlock(System.currentTimeMillis()) > 0L) {
+            miningState = "waiting_interval";
+            return;
+        }
+        miningState = "ready";
+    }
+
     private void minerLoop() {
+        long startWaitSyncMs = System.currentTimeMillis();
         while (running.get() && modeStatus.miningAllowed && !miningStop.get()) {
             try {
-                // In full mode, wait until we've had a chance to sync chain tip.
-                long waitMs = chain.getMsUntilNextBlock(System.currentTimeMillis());
-                if (waitMs > 0L) {
-                    Thread.sleep(Math.min(waitMs, 5_000L));
+                // Give a freshly connected peer up to 2s to deliver CHAIN before mining locally.
+                if (hasPeerAhead() && (System.currentTimeMillis() - startWaitSyncMs < 2_500L)) {
+                    miningState = "waiting_sync";
+                    notifyListener();
+                    Thread.sleep(400L);
                     continue;
                 }
+                long waitMs = chain.getMsUntilNextBlock(System.currentTimeMillis());
+                if (waitMs > 0L) {
+                    miningState = "waiting_interval";
+                    notifyListener();
+                    Thread.sleep(Math.min(waitMs, 1_000L));
+                    continue;
+                }
+                miningState = "hashing";
+                notifyListener();
                 Map<String, Object> mined = chain.mineNextBlock(wallet.address, miningStop);
                 if (mined != null) {
                     blocksMinedCount++;
-                    lastEvent = "Bloque #" + JsonCodec.getLong(mined, "index", 0L) + " minado (+2 tokens)";
+                    long idx = JsonCodec.getLong(mined, "index", 0L);
+                    lastEvent = "Bloque #" + idx + " minado (+2 tokens)";
                     broadcast("NEW_BLOCK", buildNewBlockPayload(mined));
+                    notifyPersist();
+                    updateMiningStateLabel();
                     notifyListener();
                 } else {
-                    Thread.sleep(500L);
+                    updateMiningStateLabel();
+                    Thread.sleep(400L);
                 }
             } catch (InterruptedException ignored) {
                 break;
@@ -213,6 +312,17 @@ public final class P2PNodeEngine {
                 }
             }
         }
+        updateMiningStateLabel();
+    }
+
+    private boolean hasPeerAhead() {
+        long local = chain.getChainHeight();
+        for (PeerConn p : peers.values()) {
+            if (p.handshaked && p.client.isOpen() && p.remoteHeight > local) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void supervisorLoop() {
@@ -221,6 +331,9 @@ public final class P2PNodeEngine {
         while (running.get()) {
             try {
                 boolean connectedAny = false;
+                if (!bootstrapEndpoints.isEmpty()) {
+                    lastDialAttemptMs = System.currentTimeMillis();
+                }
                 for (String ep : bootstrapEndpoints) {
                     PeerConn existing = peers.get(ep);
                     if (existing == null || !existing.client.isOpen()) {
@@ -239,11 +352,14 @@ public final class P2PNodeEngine {
                         }
                     }
                 }
-                if (connectedAny) {
-                    backoffMs = 2_000L;
-                } else {
-                    backoffMs = Math.min(backoffMs * 2L, 30_000L);
+                if (pingTick % 6 == 0) {
+                    for (PeerConn p : getSortedFullPeers()) {
+                        requestPublicNames(p);
+                    }
                 }
+                updateMiningStateLabel();
+                notifyListener();
+                backoffMs = connectedAny ? 2_000L : Math.min(backoffMs * 2L, 20_000L);
                 Thread.sleep(connectedAny ? 5_000L : backoffMs);
             } catch (InterruptedException ignored) {
                 break;
@@ -253,7 +369,7 @@ public final class P2PNodeEngine {
     }
 
     private void dial(String endpoint) {
-        if (!running.get() || !isAllowedEndpoint(endpoint)) return;
+        if (!running.get() || validateEndpointReason(endpoint) != null) return;
         final PeerConn[] holder = new PeerConn[1];
         WsClient ws = new WsClient(endpoint, socketProtector, new WsClient.Listener() {
             @Override
@@ -277,7 +393,9 @@ public final class P2PNodeEngine {
             @Override
             public void onClose(String reason) {
                 peers.remove(endpoint);
-                lastEvent = "Peer desconectado";
+                if (reason != null && !reason.equals("Node stopping")) {
+                    lastEvent = "Desconectado de " + endpoint + " (" + reason + ")";
+                }
                 notifyListener();
             }
         });
@@ -285,12 +403,15 @@ public final class P2PNodeEngine {
         holder[0] = conn;
         peers.put(endpoint, conn);
         try {
-            ws.connect(8_000);
+            ws.connect(6_000);
             send(conn, "HELLO", buildHandshakePayload());
-            lastEvent = "Handshake enviado";
+            lastEvent = "Handshake enviado a " + endpoint;
+            notifyListener();
         } catch (Exception e) {
             peers.remove(endpoint);
-            lastEvent = "Sin conexion a " + endpoint;
+            String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+            lastEvent = "Fallo conexion a " + endpoint + ": " + msg;
+            notifyListener();
         }
     }
 
@@ -325,25 +446,36 @@ public final class P2PNodeEngine {
         return payload;
     }
 
-    private boolean verifyRemoteHandshake(Map<String, Object> payload) {
-        if (!ChainCore.PROTOCOL_VERSION.equals(JsonCodec.getString(payload, "protocol", ""))) return false;
-        if (!chain.networkId.equals(JsonCodec.getString(payload, "networkId", ""))) return false;
-        if (!chain.genesisHash.equals(JsonCodec.getString(payload, "genesisHash", ""))) return false;
-        if (JsonCodec.getLong(payload, "difficulty", -1L) != chain.difficulty) return false;
+    private String verifyRemoteHandshakeReason(Map<String, Object> payload) {
+        if (!ChainCore.PROTOCOL_VERSION.equals(JsonCodec.getString(payload, "protocol", ""))) {
+            return "PROTOCOL_MISMATCH";
+        }
+        if (!chain.networkId.equals(JsonCodec.getString(payload, "networkId", ""))) {
+            return "NETWORK_MISMATCH";
+        }
+        if (!chain.genesisHash.equals(JsonCodec.getString(payload, "genesisHash", ""))) {
+            return "GENESIS_MISMATCH";
+        }
+        if (JsonCodec.getLong(payload, "difficulty", -1L) != chain.difficulty) {
+            return "DIFFICULTY_MISMATCH";
+        }
         long remoteInterval = JsonCodec.getLong(payload, "minBlockIntervalMs", chain.minBlockIntervalMs);
-        if (remoteInterval != chain.minBlockIntervalMs) return false;
+        if (remoteInterval != chain.minBlockIntervalMs) {
+            return "BLOCK_INTERVAL_MISMATCH (remoto=" + remoteInterval + "ms)";
+        }
 
         String pub = JsonCodec.getString(payload, "publicKey", null);
         String nid = JsonCodec.getString(payload, "nodeId", null);
         String challenge = JsonCodec.getString(payload, "challenge", null);
         String sig = JsonCodec.getString(payload, "signature", null);
         if (!CryptoUtil.isValidPublicKey(pub) || nid == null || challenge == null || challenge.length() < 16 || sig == null) {
-            return false;
+            return "INVALID_PUBLIC_KEY";
         }
-        if (!nid.equals(CryptoUtil.deriveNodeId(pub)) || nid.equals(wallet.nodeId)) return false;
+        if (!nid.equals(CryptoUtil.deriveNodeId(pub))) return "INVALID_NODE_ID";
+        if (nid.equals(wallet.nodeId)) return "SELF_CONNECTION";
 
         String pinned = knownNodeKeys.get(nid);
-        if (pinned != null && !pinned.equals(pub)) return false;
+        if (pinned != null && !pinned.equals(pub)) return "NODE_KEY_MISMATCH";
 
         Map<String, Object> signed = JsonCodec.obj();
         signed.put("protocol", JsonCodec.getString(payload, "protocol", ""));
@@ -358,10 +490,10 @@ public final class P2PNodeEngine {
             signed.put("onionPublicKey", payload.get("onionPublicKey"));
         }
         signed.put("challenge", challenge);
-        if (!CryptoUtil.verifySignature(pub, signed, sig)) return false;
+        if (!CryptoUtil.verifySignature(pub, signed, sig)) return "INVALID_SIGNATURE";
 
         knownNodeKeys.putIfAbsent(nid, pub);
-        return true;
+        return null;
     }
 
     private void handleMessage(PeerConn peer, String text) {
@@ -375,9 +507,16 @@ public final class P2PNodeEngine {
             Map<String, Object> payload = JsonCodec.getMap(msg, "payload");
             if (payload == null) payload = Collections.emptyMap();
 
+            if ("ERROR".equals(type)) {
+                handleError(payload);
+                return;
+            }
             if ("HELLO".equals(type)) {
-                if (!verifyRemoteHandshake(payload)) {
-                    peer.client.close("Invalid HELLO");
+                String bad = verifyRemoteHandshakeReason(payload);
+                if (bad != null) {
+                    lastEvent = "HELLO rechazado: " + bad;
+                    peer.client.close(bad);
+                    notifyListener();
                     return;
                 }
                 completeHandshake(peer, payload);
@@ -386,8 +525,11 @@ public final class P2PNodeEngine {
                 return;
             }
             if ("HELLO_ACK".equals(type)) {
-                if (!verifyRemoteHandshake(payload)) {
-                    peer.client.close("Invalid HELLO_ACK");
+                String bad = verifyRemoteHandshakeReason(payload);
+                if (bad != null) {
+                    lastEvent = "HELLO_ACK rechazado: " + bad;
+                    peer.client.close(bad);
+                    notifyListener();
                     return;
                 }
                 completeHandshake(peer, payload);
@@ -401,10 +543,13 @@ public final class P2PNodeEngine {
                     handleHeaders(peer, payload);
                     break;
                 case "CHAIN":
-                    handleChain(payload);
+                    handleChain(peer, payload);
                     break;
                 case "NEW_BLOCK":
                     handleNewBlock(peer, payload);
+                    break;
+                case "PUBLIC_NAMES":
+                    handlePublicNames(payload);
                     break;
                 case "NAME_PROOF":
                     handleNameProof(payload);
@@ -414,9 +559,6 @@ public final class P2PNodeEngine {
                     break;
                 case "CHUNK":
                     handleChunk(payload);
-                    break;
-                case "ERROR":
-                    handleError(payload);
                     break;
                 case "PEER_EXCHANGE":
                     handlePeerExchange(payload);
@@ -434,7 +576,7 @@ public final class P2PNodeEngine {
         peer.remoteMode = JsonCodec.getString(payload, "mode", "full");
         peer.remoteHeight = JsonCodec.getLong(payload, "chainHeight", 0L);
         peer.handshaked = true;
-        lastEvent = "Conectado a " + peer.nodeId;
+        lastEvent = "Conectado a " + peer.nodeId + " (altura remota #" + peer.remoteHeight + ")";
         notifyListener();
     }
 
@@ -457,6 +599,14 @@ public final class P2PNodeEngine {
             peer.pendingHeaders = new ArrayList<>();
             send(peer, "GET_HEADERS", req);
         }
+    }
+
+    public void requestPublicNames(PeerConn peer) {
+        if (peer == null || !peer.handshaked || "light".equals(peer.remoteMode)) return;
+        Map<String, Object> req = JsonCodec.obj();
+        req.put("limit", 100L);
+        req.put("requestId", CryptoUtil.randomHex(8));
+        send(peer, "GET_PUBLIC_NAMES", req);
     }
 
     @SuppressWarnings("unchecked")
@@ -483,15 +633,18 @@ public final class P2PNodeEngine {
         } else {
             List<Map<String, Object>> candidate = peer.pendingHeaders;
             peer.pendingHeaders = null;
-            if (chain.replaceHeaders(candidate)) {
+            boolean updated = chain.replaceHeaders(candidate);
+            if (updated) {
                 lastEvent = "Cabeceras sincronizadas: #" + chain.getHeaderHeight();
+                notifyPersist();
                 notifyListener();
             }
+            requestPublicNames(peer);
         }
     }
 
     @SuppressWarnings("unchecked")
-    private void handleChain(Map<String, Object> payload) {
+    private void handleChain(PeerConn peer, Map<String, Object> payload) {
         List<Object> raw = JsonCodec.getList(payload, "chain");
         if (raw == null) return;
         List<Map<String, Object>> candidate = new ArrayList<>(raw.size());
@@ -500,8 +653,10 @@ public final class P2PNodeEngine {
         }
         if (chain.replaceChain(candidate)) {
             lastEvent = "Cadena sincronizada: #" + chain.getChainHeight();
+            notifyPersist();
             notifyListener();
         }
+        requestPublicNames(peer);
     }
 
     private void handleNewBlock(PeerConn peer, Map<String, Object> payload) {
@@ -510,6 +665,8 @@ public final class P2PNodeEngine {
         if ("full".equals(modeStatus.effectiveMode)) {
             if (chain.addBlock(block)) {
                 lastEvent = "Nuevo bloque #" + chain.getChainHeight();
+                notifyPersist();
+                requestPublicNames(peer);
                 notifyListener();
             } else if (JsonCodec.getLong(block, "index", 0L) > chain.getChainHeight() + 1) {
                 send(peer, "GET_CHAIN", JsonCodec.obj());
@@ -517,10 +674,35 @@ public final class P2PNodeEngine {
         } else {
             if (chain.addHeader(block)) {
                 lastEvent = "Nueva cabecera #" + chain.getHeaderHeight();
+                notifyPersist();
+                requestPublicNames(peer);
                 notifyListener();
             } else if (JsonCodec.getLong(block, "index", 0L) > chain.getHeaderHeight() + 1) {
                 requestSync(peer);
             }
+        }
+    }
+
+    private void handlePublicNames(Map<String, Object> payload) {
+        List<Object> entries = JsonCodec.getList(payload, "entries");
+        if (entries == null) return;
+        int verified = 0;
+        for (Object item : entries) {
+            if (!(item instanceof Map)) continue;
+            @SuppressWarnings("unchecked")
+            Map<String, Object> entry = (Map<String, Object>) item;
+            Map<String, Object> tx = JsonCodec.getMap(entry, "tx");
+            int blockIndex = JsonCodec.getInt(entry, "blockIndex", -1);
+            int txIndex = JsonCodec.getInt(entry, "txIndex", -1);
+            List<Object> proof = JsonCodec.getList(entry, "merkleProof");
+            if (chain.applyVerifiedNameProof(tx, blockIndex, txIndex, proof)) {
+                verified++;
+            }
+        }
+        if (verified > 0) {
+            lastEvent = "Directorio .chain verificado: " + chain.listPublicDomains().size() + " enlaces";
+            notifyPersist();
+            notifyListener();
         }
     }
 
@@ -563,8 +745,14 @@ public final class P2PNodeEngine {
 
     private void handleError(Map<String, Object> payload) {
         String reqId = JsonCodec.getString(payload, "requestId", null);
-        if (reqId == null) return;
-        String reason = JsonCodec.getString(payload, "reason", "Peer error");
+        String reason = JsonCodec.getString(payload, "reason",
+                JsonCodec.getString(payload, "errorType", "Peer error"));
+        String detail = JsonCodec.getString(payload, "message", reason);
+        if (reqId == null) {
+            lastEvent = "Peer rechazo: " + reason + " (" + detail + ")";
+            notifyListener();
+            return;
+        }
         CompletableFuture<Map<String, Object>> nf = pendingName.remove(reqId);
         if (nf != null) nf.completeExceptionally(new RuntimeException(reason));
         CompletableFuture<Map<String, Object>> mf = pendingManifest.remove(reqId);
@@ -582,7 +770,8 @@ public final class P2PNodeEngine {
             @SuppressWarnings("unchecked")
             Map<String, Object> entry = (Map<String, Object>) item;
             String ep = JsonCodec.getString(entry, "endpoint", null);
-            if (ep != null && isAllowedEndpoint(ep) && !bootstrapEndpoints.contains(ep) && bootstrapEndpoints.size() < 24) {
+            if (ep != null && validateEndpointReason(ep) == null
+                    && !bootstrapEndpoints.contains(ep) && bootstrapEndpoints.size() < 24) {
                 bootstrapEndpoints.add(ep);
             }
         }
@@ -611,13 +800,13 @@ public final class P2PNodeEngine {
                     int txIndex = JsonCodec.getInt(res, "txIndex", -1);
                     List<Object> proof = JsonCodec.getList(res, "merkleProof");
                     if (chain.applyVerifiedNameProof(tx, blockIndex, txIndex, proof)) {
+                        notifyPersist();
                         return chain.resolveName(norm);
                     }
                 } else {
                     return null;
                 }
             } catch (Exception ignored) {
-                // Fallback to next full peer.
             }
         }
         return null;
@@ -760,17 +949,54 @@ public final class P2PNodeEngine {
         return lastEvent;
     }
 
+    public List<String> getBootstrapTargets() {
+        return new ArrayList<>(bootstrapEndpoints);
+    }
+
+    public List<String> getRejectedTargets() {
+        return new ArrayList<>(rejectedTargets);
+    }
+
     public Map<String, Object> getStatusSnapshot() {
+        updateMiningStateLabel();
+        long msNext = chain.getMsUntilNextBlock(System.currentTimeMillis());
+        List<Object> peerSummaries = new ArrayList<>();
+        for (PeerConn p : peers.values()) {
+            if (p.handshaked && p.client.isOpen()) {
+                Map<String, Object> ps = JsonCodec.obj();
+                ps.put("nodeId", p.nodeId);
+                ps.put("mode", p.remoteMode);
+                ps.put("height", p.remoteHeight);
+                ps.put("rttMs", p.rttMs >= 9000.0 ? -1L : Math.round(p.rttMs));
+                peerSummaries.add(ps);
+            }
+        }
+
         Map<String, Object> s = JsonCodec.obj();
         s.put("nodeId", wallet.nodeId);
         s.put("walletAddress", wallet.address);
         s.put("chainHeight", (long) chain.getHeaderHeight());
+        s.put("nextBlockIndex", (long) chain.getHeaderHeight() + 1L);
         s.put("balance", chain.getBalance(wallet.address));
-        s.put("peerCount", (long) getHandshakedPeerCount());
+        s.put("miningReward", ChainCore.DEFAULT_MINING_REWARD);
+        s.put("blockIntervalMs", chain.minBlockIntervalMs);
+        s.put("blockIntervalLabel", ChainCore.formatIntervalLabel(chain.minBlockIntervalMs));
+        s.put("msUntilNextBlock", msNext);
+        s.put("nextBlockCountdown", ChainCore.formatDurationMs(msNext));
+        s.put("miningState", miningState);
+        s.put("miningTargetIndex", chain.currentMiningIndex);
+        s.put("miningNonce", chain.currentMiningNonce);
+        s.put("hashRateHps", chain.currentHashRateHps);
+        s.put("peerCount", (long) peerSummaries.size());
+        s.put("peers", peerSummaries);
         s.put("blocksMined", blocksMinedCount);
-        s.put("msUntilNextBlock", chain.getMsUntilNextBlock(System.currentTimeMillis()));
         s.put("cacheBytes", (long) chain.getChunkCacheBytes());
+        s.put("publicDomainCount", (long) chain.listPublicDomains().size());
+        s.put("bootstrapTargets", new ArrayList<Object>(bootstrapEndpoints));
+        s.put("rejectedTargets", new ArrayList<Object>(rejectedTargets));
+        s.put("recentBlocks", new ArrayList<Object>(chain.getRecentBlocksSummary(8)));
         s.put("lastEvent", lastEvent);
+        s.put("lastDialAttemptMs", lastDialAttemptMs);
         s.put("mode", modeStatus.toMap());
         return s;
     }
@@ -812,19 +1038,26 @@ public final class P2PNodeEngine {
         return out;
     }
 
-    private boolean isAllowedEndpoint(String ep) {
+    private String validateEndpointReason(String ep) {
         try {
             java.net.URI u = java.net.URI.create(ep);
             String sch = u.getScheme() != null ? u.getScheme().toLowerCase() : "";
-            if (!"wss".equals(sch) && !(localMode && "ws".equals(sch))) {
-                return false;
+            if (!"wss".equals(sch) && !"ws".equals(sch)) {
+                return "Usa ws://, wss:// o chain://...";
+            }
+            if ("ws".equals(sch) && !localMode) {
+                return "Activa 'Modo local' para usar ws:// sin TLS";
             }
             String host = u.getHost();
-            if (host == null || host.isEmpty()) return false;
-            if (!localMode && isPrivateHost(host)) return false;
-            return true;
+            if (host == null || host.isEmpty()) {
+                return "Falta host/IP en la URL";
+            }
+            if (!localMode && isPrivateHost(host)) {
+                return "Activa 'Modo local' para IP privada/Tailscale (" + host + ")";
+            }
+            return null;
         } catch (Exception ignored) {
-            return false;
+            return "URL invalida";
         }
     }
 
@@ -874,5 +1107,10 @@ public final class P2PNodeEngine {
     private void notifyListener() {
         StatusListener l = statusListener;
         if (l != null) l.onStatusChanged();
+    }
+
+    private void notifyPersist() {
+        PersistListener pl = persistListener;
+        if (pl != null) pl.onPersistNeeded();
     }
 }
