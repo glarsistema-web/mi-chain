@@ -9,6 +9,8 @@ CHAIN_BOOTSTRAP="${CHAIN_BOOTSTRAP:-}"
 CHAIN_INSTALL_DIR="${CHAIN_INSTALL_DIR:-$HOME/.local/share/mi-chain}"
 CHAIN_BIN_DIR="${CHAIN_BIN_DIR:-$HOME/.local/bin}"
 CHAIN_REGION="${CHAIN_REGION:-}"
+CHAIN_PROFILE="${CHAIN_PROFILE:-pc}"
+CHAIN_HYBRID_MODE="${CHAIN_HYBRID_MODE:-auto}"
 CHAIN_PORT="${CHAIN_PORT:-3001}"
 CHAIN_API_PORT="${CHAIN_API_PORT:-4001}"
 CHAIN_LOCAL="${CHAIN_LOCAL:-0}"
@@ -549,11 +551,30 @@ check_no_newlines "$CHAIN_BIN_DIR" "CHAIN_BIN_DIR"
 
 if [ -n "$CHAIN_BOOTSTRAP" ]; then
   check_no_newlines "$CHAIN_BOOTSTRAP" "CHAIN_BOOTSTRAP"
-  case "$CHAIN_BOOTSTRAP" in
-    ws://*|wss://*) ;;
-    *) die "CHAIN_BOOTSTRAP debe usar ws:// o wss:// (recibido: $CHAIN_BOOTSTRAP)." ;;
-  esac
+  old_ifs="$IFS"
+  IFS=','
+  for boot_item in $CHAIN_BOOTSTRAP; do
+    boot_trimmed="$(printf '%s' "$boot_item" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+    [ -n "$boot_trimmed" ] || continue
+    case "$boot_trimmed" in
+      ws://*|wss://*) ;;
+      *) IFS="$old_ifs"; die "CHAIN_BOOTSTRAP debe usar ws:// o wss:// (recibido: $boot_trimmed)." ;;
+    esac
+  done
+  IFS="$old_ifs"
 fi
+
+CHAIN_PROFILE="$(printf '%s' "$CHAIN_PROFILE" | tr '[:upper:]' '[:lower:]')"
+case "$CHAIN_PROFILE" in
+  pc|mobile) ;;
+  *) die "CHAIN_PROFILE invalido: '$CHAIN_PROFILE'. Usa 'pc' o 'mobile'." ;;
+esac
+
+CHAIN_HYBRID_MODE="$(printf '%s' "$CHAIN_HYBRID_MODE" | tr '[:upper:]' '[:lower:]')"
+case "$CHAIN_HYBRID_MODE" in
+  auto|light|full) ;;
+  *) die "CHAIN_HYBRID_MODE invalido: '$CHAIN_HYBRID_MODE'. Usa 'auto', 'light' o 'full'." ;;
+esac
 
 if [ -n "$CHAIN_REGION" ]; then
   check_no_newlines "$CHAIN_REGION" "CHAIN_REGION"
@@ -652,7 +673,7 @@ API_URL="http://127.0.0.1:$CHAIN_API_PORT"
 INDEX_JS="$APP_DIR/index.js"
 SERVICE_CMD="$CHAIN_BIN_DIR/chain-servicio"
 
-set -- "$NODE_BIN" "$INDEX_JS" nodo --data-dir "$DATA_DIR" --port "$CHAIN_PORT" --api-port "$CHAIN_API_PORT" --block-interval-ms 1200000
+set -- "$NODE_BIN" "$INDEX_JS" nodo --data-dir "$DATA_DIR" --port "$CHAIN_PORT" --api-port "$CHAIN_API_PORT" --block-interval-ms 1200000 --profile "$CHAIN_PROFILE" --hybrid-mode "$CHAIN_HYBRID_MODE"
 if [ "$LOCAL_FLAG" -eq 1 ]; then
   set -- "$@" --local
 fi
@@ -660,7 +681,7 @@ if [ -n "$CHAIN_REGION" ]; then
   set -- "$@" --region "$CHAIN_REGION"
 fi
 if [ -n "$CHAIN_BOOTSTRAP" ]; then
-  set -- "$@" --peers "$CHAIN_BOOTSTRAP"
+  set -- "$@" --bootstrap "$CHAIN_BOOTSTRAP"
 fi
 if [ "$AUTO_MINE_FLAG" -eq 1 ]; then
   set -- "$@" --mine-loop --mine-interval-ms 1200000
@@ -705,6 +726,7 @@ printf '%s\n'   "  Carpeta instalada : $CHAIN_INSTALL_DIR"
 printf '%s\n'   "  Datos persistidos : $DATA_DIR"
 printf '%s\n'   "  Comandos en       : $CHAIN_BIN_DIR"
 printf '%s\n'   "  Node.js usado     : $NODE_VER_DISPLAY ($NODE_BIN)"
+printf '%s\n'   "  Perfil / Modo     : $CHAIN_PROFILE / $CHAIN_HYBRID_MODE"
 printf '%s\n'   "  Auto-minado       : $mine_desc"
 printf '%s\n'   "  Directorio web    : $API_URL/ (solo en tu equipo, NO expuesto a Internet)"
 printf '\n%s\n' '  Comandos listos para usar:'
