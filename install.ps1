@@ -14,6 +14,8 @@ param(
     [string]$Bootstrap = $env:CHAIN_BOOTSTRAP,
     [string]$InstallDir = $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'mi-chain' } else { Join-Path $env:USERPROFILE '.mi-chain' }),
     [string]$Region = $env:CHAIN_REGION,
+    [string]$Profile = $(if ($env:CHAIN_PROFILE) { $env:CHAIN_PROFILE } else { 'pc' }),
+    [string]$HybridMode = $(if ($env:CHAIN_HYBRID_MODE) { $env:CHAIN_HYBRID_MODE } else { 'auto' }),
     [int]$Port = 3001,
     [int]$ApiPort = 4001,
     [switch]$Local,
@@ -267,14 +269,31 @@ Test-SafeCmdText -Value $StartupDir -Label 'StartupDir'
 if (-not [string]::IsNullOrWhiteSpace($Bootstrap)) {
     $Bootstrap = $Bootstrap.Trim()
     Test-SafeCmdText -Value $Bootstrap -Label 'Bootstrap'
-    [System.Uri]$bootUri = $null
-    if (-not [System.Uri]::TryCreate($Bootstrap, [System.UriKind]::Absolute, [ref]$bootUri)) {
-        throw "Bootstrap no es una URL valida: $Bootstrap"
+    $bootItems = @($Bootstrap.Split(',') | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($bootItems.Count -eq 0) {
+        throw 'Bootstrap no contiene ninguna URL valida.'
     }
-    $bootScheme = $bootUri.Scheme.ToLowerInvariant()
-    if ($bootScheme -ne 'ws' -and $bootScheme -ne 'wss') {
-        throw "Bootstrap debe usar ws:// o wss:// (recibido: $Bootstrap)."
+    foreach ($bootItem in $bootItems) {
+        [System.Uri]$bootUri = $null
+        if (-not [System.Uri]::TryCreate($bootItem, [System.UriKind]::Absolute, [ref]$bootUri)) {
+            throw "Bootstrap no es una URL valida: $bootItem"
+        }
+        $bootScheme = $bootUri.Scheme.ToLowerInvariant()
+        if ($bootScheme -ne 'ws' -and $bootScheme -ne 'wss') {
+            throw "Bootstrap debe usar ws:// o wss:// (recibido: $bootItem)."
+        }
     }
+    $Bootstrap = $bootItems -join ','
+}
+
+$Profile = if ([string]::IsNullOrWhiteSpace($Profile)) { 'pc' } else { $Profile.Trim().ToLowerInvariant() }
+if ($Profile -ne 'pc' -and $Profile -ne 'mobile') {
+    throw "Profile invalido: '$Profile'. Usa 'pc' o 'mobile'."
+}
+
+$HybridMode = if ([string]::IsNullOrWhiteSpace($HybridMode)) { 'auto' } else { $HybridMode.Trim().ToLowerInvariant() }
+if ($HybridMode -ne 'auto' -and $HybridMode -ne 'light' -and $HybridMode -ne 'full') {
+    throw "HybridMode invalido: '$HybridMode'. Usa 'auto', 'light' o 'full'."
 }
 
 if (-not [string]::IsNullOrWhiteSpace($Region)) {
@@ -365,7 +384,7 @@ try {
     $menuCmdPath = Join-Path $BinDir 'chain-menu.cmd'
     $startupVbsPath = Join-Path $StartupDir 'mi-chain-nodo.vbs'
 
-    $nodoArgs = "nodo --data-dir `"$cmdData`" --port $Port --api-port $ApiPort --block-interval-ms 1200000"
+    $nodoArgs = "nodo --data-dir `"$cmdData`" --port $Port --api-port $ApiPort --block-interval-ms 1200000 --profile $Profile --hybrid-mode $HybridMode"
     if ($Local) {
         $nodoArgs = "$nodoArgs --local"
     }
@@ -375,7 +394,7 @@ try {
     }
     if (-not [string]::IsNullOrWhiteSpace($Bootstrap)) {
         $cmdBoot = Format-CmdArg -Value $Bootstrap
-        $nodoArgs = "$nodoArgs --peers `"$cmdBoot`""
+        $nodoArgs = "$nodoArgs --bootstrap `"$cmdBoot`""
     }
     if ($EffectiveAutoMine) {
         $nodoArgs = "$nodoArgs --mine-loop --mine-interval-ms 1200000"
@@ -735,6 +754,7 @@ switch (`$NormAction) {
     Write-Host "  Carpeta instalada : $InstallDir"
     Write-Host "  Datos persistidos : $DataDir"
     Write-Host "  Node.js usado     : $nodeVersionDisplay ($NodeExe)"
+    Write-Host "  Perfil / Modo     : $Profile / $HybridMode"
     $mineDesc = if ($EffectiveAutoMine) { 'ACTIVO (2 tokens cada 20 min, auto-reconexion)' } else { 'DESACTIVADO (-NoAutoMine)' }
     Write-Host "  Auto-minado       : $mineDesc"
     Write-Host "  Directorio web    : $apiUrl/ (solo en tu PC, NO expuesto a Internet)"
