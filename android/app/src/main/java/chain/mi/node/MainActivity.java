@@ -112,7 +112,7 @@ public final class MainActivity extends Activity {
         scroll.addView(root);
 
         root.addView(label("Mi-Chain · Nodo P2P Cifrado", 22, "#f8fafc", true));
-        root.addView(label("v1.0.4 · Red descentralizada cifrada · DNS .chain sin root", 13, "#94a3b8", false));
+        root.addView(label("v1.0.5 · Auto-descubrimiento cifrado · Rotacion VPS", 13, "#94a3b8", false));
 
         // Status & countdown card
         LinearLayout statusCard = card();
@@ -332,10 +332,21 @@ public final class MainActivity extends Activity {
             }
         }
 
-        statusText.setText(mining ? "Activo · COMPLETO + MINERO" : "Activo · MODO LIGERO (.chain DNS)");
+        Map<String, Object> vps = (Map<String, Object>) snap.get("vps");
+        String vpsRole = "En espera (al cargar + Wi-Fi eres VPS)";
+        if (vps != null) {
+            String r = String.valueOf(vps.get("selfRole"));
+            Object pool = vps.get("poolSize");
+            Object rank = vps.get("selfRank");
+            if ("PRIMARY_VPS".equals(r)) vpsRole = "PRIMARY_VPS (turno #1/" + pool + ")";
+            else if ("ROTATING_VPS".equals(r)) vpsRole = "ROTATING_VPS (turno #" + rank + "/" + pool + ")";
+        }
+
+        statusText.setText(mining ? "Activo · COMPLETO + MINERO + VPS" : "Activo · MODO LIGERO (.chain DNS)");
         statusText.setTextColor(Color.parseColor(mining ? "#4ade80" : "#38bdf8"));
         statsText.setText(
-                "Peers:     " + snap.get("peerCount") + " (canal cifrado TLS)\n"
+                "Peers:     " + snap.get("peerCount") + " (canal cifrado TLS pineado)\n"
+                        + "Rol VPS:   " + vpsRole + "\n"
                         + "Enlaces:   " + snap.get("publicDomainCount") + " .chain verificados\n"
                         + "Cadena:    Bloque #" + snap.get("chainHeight") + " (minados aqui: " + snap.get("blocksMined") + ")\n"
                         + "Saldo:     " + snap.get("balance") + " tokens (2/bloque)\n"

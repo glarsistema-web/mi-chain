@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "networkId": "local-ipv4-testnet",
+  "rotationRule": "all-full-nodes-become-vps",
+  "updatedAt": "2026-12-28T19:40:00.000Z",
+  "note": "Lista rotativa de semillas publicas cifradas (wss://). Agrega aqui los endpoints TLS publicos de los nodos PC/VPS que se unan a la red para rotacion automatica en 4G/5G.",
+  "seeds": []
+}

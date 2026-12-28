@@ -312,7 +312,7 @@ public final class LocalGatewayServer {
         String modeText = "full".equals(mode.effectiveMode) ? "COMPLETO" : "LIGERO";
         return "<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.4</title>"
+                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.5</title>"
                 + "<style>:root{color-scheme:dark}*{box-sizing:border-box}"
                 + "body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;font-size:15px;line-height:1.4}"
                 + ".w{max-width:680px;margin:0 auto;padding:16px 14px 30px}"
@@ -332,7 +332,7 @@ public final class LocalGatewayServer {
                 + ".btn{display:inline-block;padding:6px 12px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;font-size:.84rem;font-weight:600}"
                 + ".muted{color:#64748b;font-size:.86rem}</style></head><body><div class=\"w\">"
                 + "<h1>Mi-Chain &middot; Nodo Android</h1>"
-                + "<p class=\"lead\">v1.0.4 &middot; Red P2P cifrada (solo TLS / chain://) &middot; DNS .chain</p>"
+                + "<p class=\"lead\">v1.0.5 &middot; Auto-descubrimiento cifrado + rotacion VPS</p>"
                 + "<div class=\"g\">"
                 + "<div class=\"c\"><div class=\"k\">Modo</div><div class=\"v\">" + esc(modeText) + "</div><div class=\"sub\">" + esc(mode.reason) + "</div></div>"
                 + "<div class=\"c\"><div class=\"k\">Peers</div><div class=\"v\">" + esc(String.valueOf(st.get("peerCount"))) + "</div><div class=\"sub\">Red P2P</div></div>"
@@ -341,8 +341,9 @@ public final class LocalGatewayServer {
                 + "<div class=\"c\"><div class=\"k\">Cadencia</div><div class=\"v\">" + esc(intervalLabel) + "</div><div class=\"sub\">Proximo bloque: " + esc(countdown) + "</div></div>"
                 + "<div class=\"c\"><div class=\"k\">Mineria</div><div class=\"v\">" + esc(miningLabel) + "</div><div class=\"sub\">Nonce: " + JsonCodec.getLong(st, "miningNonce", 0L) + "</div></div>"
                 + "</div>"
-                + "<div class=\"sec\"><h2>Red P2P cifrada</h2>"
+                + "<div class=\"sec\"><h2>Red P2P cifrada (rotacion VPS)</h2>"
                 + "<div class=\"sub\">Semillas: <span class=\"mono\">" + bootLine + "</span></div>"
+                + "<div class=\"sub\">Rol VPS: <span class=\"mono\">" + esc(formatVpsRole(JsonCodec.getMap(st, "vps"))) + "</span></div>"
                 + "<div class=\"sub\">Estado: <span class=\"mono\">" + esc(String.valueOf(st.get("lastEvent"))) + "</span></div>"
                 + rejHtml
                 + "<div class=\"tip\">Nota: si el navegador no abre http://web.chain, desactiva <strong>DNS privado</strong> en Ajustes &rarr; Red de Android.</div>"
@@ -432,6 +433,16 @@ public final class LocalGatewayServer {
             }
         }
         return null;
+    }
+
+    private static String formatVpsRole(Map<String, Object> vps) {
+        if (vps == null) return "CLIENT_LIGHT";
+        String role = JsonCodec.getString(vps, "selfRole", "CLIENT_LIGHT");
+        long pool = JsonCodec.getLong(vps, "poolSize", 0L);
+        long rank = JsonCodec.getLong(vps, "selfRank", -1L);
+        if ("PRIMARY_VPS".equals(role)) return "PRIMARY_VPS (turno #1/" + pool + ")";
+        if ("ROTATING_VPS".equals(role)) return "ROTATING_VPS (turno #" + rank + "/" + pool + ")";
+        return "En espera (al cargar + Wi-Fi te unes como VPS)";
     }
 
     private static String esc(String s) {

@@ -11,11 +11,16 @@ import java.net.Socket;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
 import java.util.Base64;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
 
 /**
  * Minimal, pure-Java RFC 6455 masked WebSocket client supporting ws:// and wss://
@@ -38,6 +43,7 @@ public final class WsClient {
     private final URI uri;
     private final SocketProtector protector;
     private final Listener listener;
+    private final String pinnedCertSha256;
     private final Object writeLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private volatile Socket socket;
@@ -45,8 +51,15 @@ public final class WsClient {
     private volatile Thread readerThread;
 
     public WsClient(String url, SocketProtector protector, Listener listener) {
+        this(url, protector, null, listener);
+    }
+
+    public WsClient(String url, SocketProtector protector, String pinnedCertSha256, Listener listener) {
         this.uri = URI.create(url);
         this.protector = protector;
+        this.pinnedCertSha256 = (pinnedCertSha256 != null && CryptoUtil.isHash64(pinnedCertSha256.toLowerCase()))
+                ? pinnedCertSha256.toLowerCase()
+                : null;
         this.listener = listener;
     }
 
@@ -76,7 +89,7 @@ public final class WsClient {
 
         Socket active = plain;
         if (secure) {
-            SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
+            SSLSocketFactory sf = buildSslSocketFactory(pinnedCertSha256);
             SSLSocket ssl = (SSLSocket) sf.createSocket(plain, host, port, true);
             ssl.startHandshake();
             active = ssl;
@@ -313,6 +326,43 @@ public final class WsClient {
             off += n;
         }
         return buf;
+    }
+
+    private static SSLSocketFactory buildSslSocketFactory(String expectedSha256) throws IOException {
+        if (expectedSha256 == null) {
+            return (SSLSocketFactory) SSLSocketFactory.getDefault();
+        }
+        try {
+            TrustManager[] tms = new TrustManager[]{
+                    new X509TrustManager() {
+                        @Override
+                        public void checkClientTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                            throw new CertificateException("Client auth not supported");
+                        }
+
+                        @Override
+                        public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
+                            if (chain == null || chain.length == 0) {
+                                throw new CertificateException("Empty server certificate chain");
+                            }
+                            String actual = CryptoUtil.sha256Hex(chain[0].getEncoded());
+                            if (!expectedSha256.equals(actual)) {
+                                throw new CertificateException("TLS cert SHA-256 pin mismatch");
+                            }
+                        }
+
+                        @Override
+                        public X509Certificate[] getAcceptedIssuers() {
+                            return new X509Certificate[0];
+                        }
+                    }
+            };
+            SSLContext ctx = SSLContext.getInstance("TLS");
+            ctx.init(null, tms, null);
+            return ctx.getSocketFactory();
+        } catch (Exception e) {
+            throw new IOException("Failed to initialize pinned TLS context", e);
+        }
     }
 
     private static String computeAccept(String key) {

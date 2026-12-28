@@ -14,6 +14,7 @@ import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.VpnService;
+import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
 import android.os.Build;
 import android.os.ParcelFileDescriptor;
@@ -22,8 +23,10 @@ import chain.mi.node.core.ChainCore;
 import chain.mi.node.core.DnsCodec;
 import chain.mi.node.core.HybridModePolicy;
 import chain.mi.node.core.JoinToken;
+import chain.mi.node.core.LanDiscoveryClient;
 import chain.mi.node.core.LocalGatewayServer;
 import chain.mi.node.core.P2PNodeEngine;
+import chain.mi.node.core.SeedListFetcher;
 import chain.mi.node.core.TunPacketCodec;
 import chain.mi.node.core.Wallet;
 
@@ -79,6 +82,8 @@ public final class MiChainVpnService extends VpnService {
     private volatile P2PNodeEngine engine;
     private volatile LocalGatewayServer gateway;
     private volatile TunTcpBridge tcpBridge;
+    private volatile LanDiscoveryClient lanDiscovery;
+    private volatile WifiManager.MulticastLock multicastLock;
     private ExecutorService dnsPool;
     private ExecutorService persistPool;
     private Thread tunReaderThread;
@@ -197,7 +202,33 @@ public final class MiChainVpnService extends VpnService {
         registerEnvironmentMonitors();
         setupVpnTunnel();
         engine.start();
+        startAutoDiscovery();
         refreshStatus();
+    }
+
+    private void startAutoDiscovery() {
+        P2PNodeEngine eng = this.engine;
+        if (eng == null) return;
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+            if (wm != null) {
+                multicastLock = wm.createMulticastLock("mi-chain-lan-discovery");
+                multicastLock.setReferenceCounted(false);
+                multicastLock.acquire();
+            }
+        } catch (Exception ignored) {
+        }
+        lanDiscovery = new LanDiscoveryClient(eng.chain, eng.wallet.nodeId,
+                (wssUrl, certPin, nodeId, height, relayCapable) ->
+                        eng.registerDiscoveredSeed(wssUrl, certPin, "LAN"));
+        lanDiscovery.start();
+
+        // Fetch rotating signed wss:// seed list for 4G/5G connectivity outside Wi-Fi.
+        new Thread(() -> {
+            for (SeedListFetcher.SeedEntry s : SeedListFetcher.fetch(SeedListFetcher.DEFAULT_SEEDS_URL, eng.chain.networkId)) {
+                eng.registerDiscoveredSeed(s.wssUrl, s.certSha256, "SEEDS");
+            }
+        }, "mi-chain-seeds").start();
     }
 
     private void setupVpnTunnel() {
@@ -457,6 +488,15 @@ public final class MiChainVpnService extends VpnService {
         }
         networkCallback = null;
 
+        if (lanDiscovery != null) {
+            lanDiscovery.stop();
+            lanDiscovery = null;
+        }
+        try {
+            if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
+        } catch (Exception ignored) {
+        }
+        multicastLock = null;
         if (tcpBridge != null) {
             tcpBridge.closeAll();
             tcpBridge = null;

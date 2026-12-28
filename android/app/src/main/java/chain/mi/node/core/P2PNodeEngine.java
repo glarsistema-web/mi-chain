@@ -82,6 +82,7 @@ public final class P2PNodeEngine {
 
     private final List<String> bootstrapEndpoints = new CopyOnWriteArrayList<>();
     private final List<String> rejectedTargets = new CopyOnWriteArrayList<>();
+    private final Map<String, String> certPins = new ConcurrentHashMap<>();
     private final Map<String, PeerConn> peers = new ConcurrentHashMap<>();
     private final Map<String, String> knownNodeKeys = new ConcurrentHashMap<>();
     private final Set<String> seenMsgIds = Collections.newSetFromMap(new ConcurrentHashMap<>());
@@ -105,6 +106,7 @@ public final class P2PNodeEngine {
     private volatile String miningState = "paused_light";
     private volatile String lastEvent = "Sin bootstrap configurado";
     private volatile long lastDialAttemptMs = 0L;
+    private volatile int lanDiscoveredCount = 0;
 
     public P2PNodeEngine(Wallet wallet, ChainCore chain, WsClient.SocketProtector socketProtector, boolean localMode) {
         this.wallet = wallet;
@@ -370,10 +372,77 @@ public final class P2PNodeEngine {
         }
     }
 
+    public void registerDiscoveredSeed(String wssUrl, String certSha256, String sourceLabel) {
+        if (wssUrl == null || !wssUrl.toLowerCase().startsWith("wss://")) return;
+        String clean = wssUrl.trim();
+        String pin = (certSha256 != null && CryptoUtil.isHash64(certSha256.toLowerCase()))
+                ? certSha256.toLowerCase()
+                : null;
+        if (pin != null) {
+            certPins.put(clean, pin);
+        } else if (isPrivateHostSafe(clean)) {
+            return; // Never trust unpinned private wss:// endpoints.
+        }
+        boolean added = false;
+        if (!bootstrapEndpoints.contains(clean)) {
+            bootstrapEndpoints.add(clean);
+            added = true;
+            if ("LAN".equals(sourceLabel)) lanDiscoveredCount++;
+        }
+        if (added) {
+            lastEvent = "Nodo cifrado descubierto (" + sourceLabel + "): rotacion VPS activa";
+            notifyListener();
+            if (running.get()) {
+                new Thread(() -> {
+                    PeerConn ex = peers.get(clean);
+                    if (ex == null || !ex.client.isOpen()) dial(clean);
+                }, "mi-chain-seed-dial").start();
+            }
+        }
+    }
+
+    private static boolean isPrivateHostSafe(String url) {
+        try {
+            String host = java.net.URI.create(url).getHost();
+            return host == null || isPrivateHost(host);
+        } catch (Exception ignored) {
+            return true;
+        }
+    }
+
+    public Map<String, Object> getRotatingVpsStatus() {
+        List<String> eligible = new ArrayList<>();
+        if (modeStatus.relayAllowed) {
+            eligible.add(wallet.nodeId);
+        }
+        for (PeerConn p : peers.values()) {
+            if (p.handshaked && p.client.isOpen() && !"light".equals(p.remoteMode) && !eligible.contains(p.nodeId)) {
+                eligible.add(p.nodeId);
+            }
+        }
+        long epoch = chain.getHeaderHeight();
+        eligible.sort(Comparator.comparing(nid -> CryptoUtil.hashData(epoch + ":" + nid)));
+        int rank = -1;
+        for (int i = 0; i < eligible.size(); i++) {
+            if (wallet.nodeId.equals(eligible.get(i))) {
+                rank = i + 1;
+                break;
+            }
+        }
+        Map<String, Object> out = JsonCodec.obj();
+        out.put("rotationRule", "all-full-nodes-become-vps");
+        out.put("poolSize", (long) eligible.size());
+        out.put("primaryVps", eligible.isEmpty() ? "" : eligible.get(0));
+        out.put("selfRank", (long) rank);
+        out.put("selfRole", rank == 1 ? "PRIMARY_VPS" : (rank > 1 ? "ROTATING_VPS" : "CLIENT_LIGHT"));
+        return out;
+    }
+
     private void dial(String endpoint) {
         if (!running.get() || validateEndpointReason(endpoint) != null) return;
         final PeerConn[] holder = new PeerConn[1];
-        WsClient ws = new WsClient(endpoint, socketProtector, new WsClient.Listener() {
+        String pin = certPins.get(endpoint);
+        WsClient ws = new WsClient(endpoint, socketProtector, pin, new WsClient.Listener() {
             @Override
             public void onText(String text) {
                 PeerConn p = holder[0];
@@ -1177,7 +1246,10 @@ public final class P2PNodeEngine {
         s.put("cacheBytes", (long) chain.getChunkCacheBytes());
         s.put("publicDomainCount", (long) pubList.size());
         s.put("publicDomains", pubList);
+        Map<String, Object> vps = getRotatingVpsStatus();
         s.put("bootstrapCount", (long) bootstrapEndpoints.size());
+        s.put("lanDiscoveredCount", (long) lanDiscoveredCount);
+        s.put("vps", vps);
         s.put("bootstrapTargets", new ArrayList<Object>(bootstrapEndpoints));
         s.put("rejectedTargets", new ArrayList<Object>(rejectedTargets));
         s.put("recentBlocks", new ArrayList<Object>(chain.getRecentBlocksSummary(10, wallet.address)));
@@ -1238,8 +1310,8 @@ public final class P2PNodeEngine {
             if (host == null || host.isEmpty()) {
                 return "Falta host en el enlace cifrado";
             }
-            if (!localMode && isPrivateHost(host)) {
-                return "Direccion privada rechazada en red descentralizada";
+            if (!localMode && isPrivateHost(host) && !certPins.containsKey(ep)) {
+                return "Direccion privada rechazada sin pin ECDSA";
             }
             return null;
         } catch (Exception ignored) {

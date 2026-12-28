@@ -264,6 +264,7 @@ describe('AC4 & AC5: Minimal-Config Hybrid Startup, Join Tokens & Strict Isolati
 
     const expectedModules = [
       'blockchain.js',
+      'discovery.js',
       'dns.js',
       'index.js',
       'onion.js',

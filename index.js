@@ -32,6 +32,12 @@ const {
 } = require('./p2p');
 const { TunnelRelayServer, TunnelClient } = require('./tunnel');
 const { ChainDnsServer } = require('./dns');
+const {
+  loadOrCreateTlsIdentity,
+  startTlsWsProxy,
+  computeRotatingRelayOrder,
+  LanDiscoveryService,
+} = require('./discovery');
 
 const MAX_API_BODY_BYTES = 1 * 1024 * 1024;
 const HASH64_RE = /^[a-f0-9]{64}$/;
@@ -587,6 +593,8 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
   const gatewayIp = String(pick('gateway-ip', 'GATEWAY_IP') || '127.0.0.1').trim();
   const upstreamDnsRaw = pick('upstream-dns', 'UPSTREAM_DNS');
   const upstreamDns = upstreamDnsRaw ? String(upstreamDnsRaw).trim() : null;
+  const lanDiscovery = flags['no-lan-discovery'] !== undefined ? false : parseBoolean(pick('lan-discovery', 'LAN_DISCOVERY'), true);
+  const tlsP2pPort = parseInteger(pick('tls-p2p-port', 'TLS_P2P_PORT'), 0, 'tls-p2p-port');
   const dnsSourcesRaw = String(pick('dns-sources', 'DNS_SOURCES') || '');
   const dnsSources = dnsSourcesRaw
     .split(',')
@@ -637,6 +645,8 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
     gatewayIp,
     upstreamDns,
     dnsSources,
+    lanDiscovery,
+    tlsP2pPort,
     peers,
     dataDir,
     difficulty,
@@ -2504,6 +2514,35 @@ function createApiServer({
         return;
       }
 
+      if (method === 'GET' && pathname === '/relay-role') {
+        const modeInfo = effectiveController ? effectiveController.getStatus() : { effectiveMode: p2p.operationMode };
+        const pool = [
+          {
+            nodeId: p2p.nodeId,
+            relayCapable: Boolean(p2p.relayCapable && modeInfo.effectiveMode !== 'light'),
+            operationMode: modeInfo.effectiveMode,
+          },
+          ...p2p.getConnectedPeers().map((peer) => ({
+            nodeId: peer.nodeId,
+            relayCapable: peer.operationMode !== 'light' && peer.relayCapable !== false,
+            operationMode: peer.operationMode || 'full',
+          })),
+        ];
+        const schedule = computeRotatingRelayOrder(pool, blockchain.getHeaderHeight());
+        const selfEntry = schedule.find((e) => e.nodeId === p2p.nodeId) || null;
+        sendJson(res, 200, {
+          rotationRule: 'all-full-nodes-become-vps',
+          epochHeight: blockchain.getHeaderHeight(),
+          selfNodeId: p2p.nodeId,
+          selfRole: selfEntry ? selfEntry.role : 'CLIENT',
+          selfRank: selfEntry ? selfEntry.rank : null,
+          poolSize: schedule.length,
+          primaryVps: schedule.length > 0 ? schedule[0].nodeId : null,
+          schedule,
+        });
+        return;
+      }
+
       if (method === 'POST' && pathname === '/peers/connect') {
         const body = await readJsonBody(req);
         if (!body.target || typeof body.target !== 'string') {
@@ -4298,6 +4337,52 @@ async function runNodeMode(config) {
   await p2p.start();
   writePidFile(config.dataDir);
   const initialMode = hybridModeController.getStatus();
+
+  let tlsProxy = null;
+  let lanDiscovery = null;
+  if (!config.gatewayOnly && config.lanDiscovery !== false && initialMode.profile === 'pc') {
+    try {
+      const tlsId = loadOrCreateTlsIdentity(config.dataDir, p2p.nodeId);
+      const wantedTlsPort = Number.isInteger(config.tlsP2pPort) && config.tlsP2pPort > 0
+        ? config.tlsP2pPort
+        : (p2p.port > 0 && p2p.port < 65535 ? p2p.port + 1 : 0);
+      try {
+        tlsProxy = await startTlsWsProxy({
+          listenHost: '0.0.0.0',
+          listenPort: wantedTlsPort,
+          targetHost: '127.0.0.1',
+          targetPort: p2p.port,
+          certPem: tlsId.certPem,
+          keyPem: tlsId.keyPem,
+        });
+      } catch (_busy) {
+        tlsProxy = await startTlsWsProxy({
+          listenHost: '0.0.0.0',
+          listenPort: 0,
+          targetHost: '127.0.0.1',
+          targetPort: p2p.port,
+          certPem: tlsId.certPem,
+          keyPem: tlsId.keyPem,
+        });
+      }
+      lanDiscovery = new LanDiscoveryService({
+        wallet,
+        networkId: p2p.networkId,
+        genesisHash: blockchain.chain[0].hash,
+        difficulty: blockchain.difficulty,
+        minBlockIntervalMs: blockchain.minBlockIntervalMs,
+        tlsPort: tlsProxy.port,
+        tlsCertSha256: tlsId.fingerprintSha256,
+        getChainHeight: () => blockchain.getHeaderHeight(),
+        getRelayEligible: () => Boolean(p2p.relayCapable && hybridModeController.getStatus().effectiveMode === 'full'),
+      });
+      await lanDiscovery.start();
+      console.log(`[VPS-TLS] Proxy TLS cifrado P2P activo en wss://0.0.0.0:${tlsProxy.port} (cert SHA-256: ${tlsId.fingerprintSha256.slice(0, 16)}...)`);
+      console.log(`[DISCOVERY] Beacon multicast ECDSA activo en 239.255.77.88:41234 (rotacion VPS automatica)`);
+    } catch (err) {
+      console.warn(`[DISCOVERY] No se pudo iniciar TLS/multicast LAN: ${err.message}`);
+    }
+  }
   const p2pScope = p2p.host === '127.0.0.1' ? 'interno (NO expuesto a Internet/Wi-Fi)' : `red (${p2p.host})`;
   console.log(`[NODE] P2P ${p2pScope} en ws://${p2p.host}:${p2p.port} (localMode=${p2p.localMode}, region=${p2p.region || 'n/a'})`);
   console.log(`[NODE] Perfil:  ${initialMode.profile} | modo=${initialMode.effectiveMode} (${initialMode.reason}) | relay=${p2p.relayCapable}`);
@@ -4503,6 +4588,12 @@ async function runNodeMode(config) {
       saveChain();
     } catch (_err) {
       // Ignore save error during shutdown
+    }
+    if (lanDiscovery) {
+      lanDiscovery.stop();
+    }
+    if (tlsProxy) {
+      await tlsProxy.stop();
     }
     if (dnsServer) {
       await dnsServer.stop();
