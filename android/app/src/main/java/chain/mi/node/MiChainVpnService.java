@@ -74,6 +74,7 @@ public final class MiChainVpnService extends VpnService {
     public static volatile int activeGatewayPort = 4001;
     public static volatile Map<String, Object> activeSnapshot = null;
     public static volatile Wallet activeWallet = null;
+    public static volatile P2PNodeEngine activeEngine = null;
 
     private final AtomicBoolean stopping = new AtomicBoolean(false);
     private final Object tunWriteLock = new Object();
@@ -198,6 +199,7 @@ public final class MiChainVpnService extends VpnService {
 
         // Strictly encrypted P2P (localMode=false blocks plaintext ws:// and private IP leaks).
         engine = new P2PNodeEngine(wallet, chain, this::protectSocket, false);
+        activeEngine = engine;
         engine.setBootstrapTargets(joined.peers);
         engine.setStatusListener(this::refreshStatus);
         engine.setPersistListener(() -> {
@@ -544,6 +546,7 @@ public final class MiChainVpnService extends VpnService {
             engine.stop();
             engine = null;
         }
+        activeEngine = null;
         if (persistPool != null) {
             persistPool.shutdownNow();
             persistPool = null;

@@ -220,6 +220,39 @@ public final class CryptoUtil {
         return JsonCodec.stableStringify(payload).getBytes(StandardCharsets.UTF_8);
     }
 
+    public static final class AesGcmResult {
+        public final byte[] ciphertext;
+        public final String ivHex;
+        public final String authTagHex;
+
+        AesGcmResult(byte[] ciphertext, String ivHex, String authTagHex) {
+            this.ciphertext = ciphertext;
+            this.ivHex = ivHex;
+            this.authTagHex = authTagHex;
+        }
+    }
+
+    public static AesGcmResult encryptAesGcm(byte[] plaintext, String keyHex) {
+        if (plaintext == null || !isHexKey64(keyHex)) {
+            throw new IllegalArgumentException("Invalid AES-256-GCM encrypt parameters");
+        }
+        try {
+            byte[] key = hexToBytes(keyHex);
+            byte[] iv = randomBytes(12);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(key, "AES"), new GCMParameterSpec(128, iv));
+            byte[] combined = cipher.doFinal(plaintext);
+            int ctLen = combined.length - 16;
+            byte[] ciphertext = new byte[ctLen];
+            byte[] tag = new byte[16];
+            System.arraycopy(combined, 0, ciphertext, 0, ctLen);
+            System.arraycopy(combined, ctLen, tag, 0, 16);
+            return new AesGcmResult(ciphertext, bytesToHex(iv), bytesToHex(tag));
+        } catch (Exception e) {
+            throw new IllegalStateException("AES-256-GCM encryption failed", e);
+        }
+    }
+
     public static byte[] decryptAesGcm(byte[] ciphertext, String keyHex, String ivHex, String authTagHex) {
         if (ciphertext == null || !isHexKey64(keyHex) || ivHex == null || !HEX24_RE.matcher(ivHex).matches()
                 || authTagHex == null || !HEX32_RE.matcher(authTagHex).matches()) {

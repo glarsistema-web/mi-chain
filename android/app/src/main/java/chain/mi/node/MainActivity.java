@@ -17,55 +17,116 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
+import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.View;
 import android.view.ViewGroup;
-import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.RadioButton;
-import android.widget.RadioGroup;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import chain.mi.node.core.ChainCore;
 import chain.mi.node.core.HybridModePolicy;
+import chain.mi.node.core.JsonCodec;
+import chain.mi.node.core.P2PNodeEngine;
 import chain.mi.node.core.Wallet;
 
 import java.io.File;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
- * Clean decentralized UI v1.0.4:
- * - Zero plaintext ws:// inputs or private-IP toggles (strictly encrypted P2P: wss:// / chain://).
- * - Focused on live blockchain state, miner countdown, block sequence (showing WHO mined each block),
- *   and verified .chain URLs directory.
+ * Mi-Chain Android v1.0.8 — modern, paginated 4-tab console:
+ * 1. Inicio: compact status hero, 2x2 metrics, segmented mode switch, single VPN toggle.
+ * 2. Enlaces: searchable, paginated, collapsible .chain directory + in-app AES-GCM publisher.
+ * 3. Bloques: paginated chain explorer (newest first, tap to expand details).
+ * 4. Wallet: node identity, private key toggle, pairing token, local portal shortcut.
  */
 public final class MainActivity extends Activity {
     private static final int REQ_VPN = 101;
     private static final int REQ_NOTIF = 102;
+    private static final int DOMAINS_PER_PAGE = 8;
+    private static final int BLOCKS_PER_PAGE = 10;
+
+    // Minimalist obsidian palette
+    private static final int BG = Color.parseColor("#090C10");
+    private static final int SURFACE = Color.parseColor("#121720");
+    private static final int SURFACE_ALT = Color.parseColor("#18202C");
+    private static final int BORDER = Color.parseColor("#222B3A");
+    private static final int INK = Color.parseColor("#F3F6FA");
+    private static final int MUTED = Color.parseColor("#7D889B");
+    private static final int ACCENT = Color.parseColor("#3B82F6");
+    private static final int GREEN = Color.parseColor("#22C55E");
+    private static final int AMBER = Color.parseColor("#F59E0B");
+    private static final int DANGER = Color.parseColor("#DC2626");
+    private static final int DANGER_SOFT = Color.parseColor("#3B1418");
 
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private TextView statusText;
-    private TextView statsText;
-    private TextView diagText;
-    private TextView blocksText;
-    private LinearLayout routesContainer;
-    private String lastRoutesSignature = "";
-    private TextView privateKeyText;
-    private EditText domainInput;
-    private RadioButton modeAuto;
-    private RadioButton modeLight;
-    private RadioButton modeFull;
-    private boolean showPrivateKey = false;
-    private boolean prefsReady = false;
     private Wallet localWallet;
+    private int activeTab = 0;
+
+    // Header
+    private View statusDot;
+    private TextView modePill;
+
+    // Tab views & bottom nav
+    private final View[] tabPages = new View[4];
+    private final TextView[] navLabels = new TextView[4];
+    private final View[] navBars = new View[4];
+
+    // Inicio widgets
+    private TextView heroBalance;
+    private TextView heroHeight;
+    private TextView heroStateLine;
+    private TextView metricPeers;
+    private TextView metricMining;
+    private TextView metricMiningSub;
+    private TextView metricVps;
+    private TextView metricDomains;
+    private TextView statusFootnote;
+    private TextView powerBtn;
+    private final TextView[] segBtns = new TextView[3];
+    private String selectedMode = HybridModePolicy.MODE_AUTO;
+
+    // Enlaces widgets & pagination state
+    private EditText domainSearch;
+    private LinearLayout domainListContainer;
+    private TextView domainPageInfo;
+    private TextView domainPrevBtn;
+    private TextView domainNextBtn;
+    private int domainPage = 0;
+    private String domainFilter = "";
+    private String expandedDomain = null;
+    private String lastDomainRenderSig = "";
+
+    // Bloques widgets & pagination state
+    private TextView blocksMeta;
+    private LinearLayout blockListContainer;
+    private TextView blockPageInfo;
+    private TextView blockPrevBtn;
+    private TextView blockNextBtn;
+    private int blockPage = 0;
+    private long expandedBlockIndex = -1L;
+    private String lastBlockRenderSig = "";
+
+    // Wallet widgets
+    private TextView privKeyView;
+    private boolean showPrivKey = false;
 
     private final Runnable uiTick = new Runnable() {
         @Override
         public void run() {
-            renderStatus();
+            renderAll();
             handler.postDelayed(this, 1000L);
         }
     };
@@ -74,14 +135,14 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         localWallet = Wallet.loadOrCreate(new File(getFilesDir(), "wallet.json"));
-        buildUi();
-        loadPrefs();
-        prefsReady = true;
+        selectedMode = getSharedPreferences(MiChainVpnService.PREFS_NAME, MODE_PRIVATE)
+                .getString(MiChainVpnService.KEY_HYBRID_MODE, HybridModePolicy.MODE_AUTO);
+        buildShell();
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
         }
-        renderStatus();
+        renderAll();
     }
 
     @Override
@@ -99,235 +160,746 @@ public final class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         if (requestCode == REQ_VPN && resultCode == RESULT_OK) {
-            launchVpnService(MiChainVpnService.ACTION_START);
+            launchService(MiChainVpnService.ACTION_START);
         }
     }
 
-    private void buildUi() {
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(Color.parseColor("#0b1120"));
-
+    private void buildShell() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        int pad = dp(18);
-        root.setPadding(pad, dp(26), pad, dp(34));
-        scroll.addView(root);
+        root.setBackgroundColor(BG);
 
-        root.addView(label("Mi-Chain · Nodo P2P Cifrado", 22, "#f8fafc", true));
-        root.addView(label("v1.0.7 · Auto-descubrimiento Wi-Fi · Rotacion VPS", 13, "#94a3b8", false));
+        // Compact single-line top bar
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(18), dp(22), dp(18), dp(12));
 
-        // Status & countdown card
-        LinearLayout statusCard = card();
-        statusText = label("Estado: Detenido", 16, "#f8fafc", true);
-        statsText = label("Sin datos todavia", 13, "#cbd5e1", false);
-        statsText.setTypeface(Typeface.MONOSPACE);
-        statusCard.addView(statusText);
-        statusCard.addView(statsText);
-        root.addView(statusCard);
+        statusDot = new View(this);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(MUTED);
+        statusDot.setBackground(dotBg);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(9), dp(9));
+        dotLp.rightMargin = dp(10);
+        header.addView(statusDot, dotLp);
 
-        // Verified .chain routes card
-        LinearLayout routesCard = card();
-        routesCard.addView(label("ENLACES .CHAIN EN LA BLOCKCHAIN", 11, "#94a3b8", true));
-        routesContainer = new LinearLayout(this);
-        routesContainer.setOrientation(LinearLayout.VERTICAL);
-        routesCard.addView(routesContainer);
-        root.addView(routesCard);
+        TextView brand = text("Mi-Chain", 19, INK, true);
+        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        header.addView(brand, brandLp);
 
-        // Direct .chain opener
-        LinearLayout openCard = card();
-        openCard.addView(label("ABRIR UN ENLACE .CHAIN", 11, "#94a3b8", true));
-        domainInput = new EditText(this);
-        domainInput.setText("www.chain");
-        domainInput.setHint("www.chain");
-        domainInput.setHintTextColor(Color.parseColor("#64748b"));
-        domainInput.setTextColor(Color.parseColor("#f8fafc"));
-        domainInput.setTextSize(14);
-        domainInput.setSingleLine(true);
-        openCard.addView(domainInput);
+        modePill = text("OFF", 11, MUTED, true);
+        modePill.setPadding(dp(10), dp(4), dp(10), dp(4));
+        modePill.setBackground(pill(SURFACE_ALT, BORDER, 999));
+        header.addView(modePill);
+        root.addView(header);
 
-        Button openChainBtn = button("Abrir http://dominio.chain", "#0284c7");
-        openChainBtn.setOnClickListener(v -> {
-            String d = domainInput.getText().toString().trim().toLowerCase()
-                    .replace("https://", "").replace("http://", "");
-            if (d.isEmpty()) d = "www.chain";
-            if (!d.contains(".")) d = d + ".chain";
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://" + d + "/")));
-        });
-        openCard.addView(openChainBtn);
-        openCard.addView(label("Nota: desactiva 'DNS privado' en Ajustes -> Red de Android para que Chrome/Firefox abran .chain.",
-                11, "#94a3b8", false));
-        root.addView(openCard);
+        // Subtle divider
+        root.addView(divider());
 
-        // Block sequence card showing WHO mined each block
-        LinearLayout diagCard = card();
-        diagCard.addView(label("BLOQUES RECIENTES (MINADOS POR OTROS NODOS O POR TI)", 11, "#94a3b8", true));
-        diagText = label("Red cifrada: esperando inicio.", 12, "#fde68a", false);
-        diagText.setTypeface(Typeface.MONOSPACE);
-        diagCard.addView(diagText);
-        blocksText = label("Secuencia: #0 Genesis", 12, "#cbd5e1", false);
-        blocksText.setTypeface(Typeface.MONOSPACE);
-        diagCard.addView(blocksText);
-        root.addView(diagCard);
+        // Swappable page host
+        FrameLayout contentHost = new FrameLayout(this);
+        LinearLayout.LayoutParams hostLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        tabPages[0] = buildHomeTab();
+        tabPages[1] = buildDomainsTab();
+        tabPages[2] = buildBlocksTab();
+        tabPages[3] = buildWalletTab();
+        for (int i = 0; i < 4; i++) {
+            tabPages[i].setVisibility(i == 0 ? View.VISIBLE : View.GONE);
+            contentHost.addView(tabPages[i], new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        root.addView(contentHost, hostLp);
 
-        // Mode card (zero ws:// box!)
-        LinearLayout cfgCard = card();
-        cfgCard.addView(label("MODO DE OPERACION DEL NODO", 11, "#94a3b8", true));
-        RadioGroup rg = new RadioGroup(this);
-        modeAuto = radio("Auto (Ligero en bateria/datos, Minero cargando + Wi-Fi)");
-        modeLight = radio("Solo Ligero (ver bloques y enlaces .chain)");
-        modeFull = radio("Forzar Completo / Minero");
-        rg.addView(modeAuto);
-        rg.addView(modeLight);
-        rg.addView(modeFull);
-        rg.setOnCheckedChangeListener((group, checkedId) -> {
-            if (!prefsReady) return;
-            saveModePref();
-            if (MiChainVpnService.isRunning) {
-                launchVpnService(MiChainVpnService.ACTION_RECONNECT);
+        // Bottom navigation bar
+        root.addView(divider());
+        LinearLayout nav = new LinearLayout(this);
+        nav.setOrientation(LinearLayout.HORIZONTAL);
+        nav.setBackgroundColor(Color.parseColor("#0C1017"));
+        nav.setPadding(dp(6), dp(4), dp(6), dp(8));
+        String[] titles = {"Inicio", "Enlaces", "Bloques", "Wallet"};
+        for (int i = 0; i < 4; i++) {
+            final int idx = i;
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER_HORIZONTAL);
+            item.setPadding(dp(4), dp(6), dp(4), dp(4));
+            View bar = new View(this);
+            bar.setBackground(pill(i == 0 ? ACCENT : Color.TRANSPARENT, Color.TRANSPARENT, 999));
+            LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(dp(26), dp(3));
+            barLp.bottomMargin = dp(6);
+            item.addView(bar, barLp);
+
+            TextView lbl = text(titles[i], 12, i == 0 ? INK : MUTED, i == 0);
+            lbl.setGravity(Gravity.CENTER);
+            item.addView(lbl);
+            item.setOnClickListener(v -> selectTab(idx));
+
+            navBars[i] = bar;
+            navLabels[i] = lbl;
+            nav.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        root.addView(nav);
+        setContentView(root);
+    }
+
+    private void selectTab(int idx) {
+        activeTab = idx;
+        for (int i = 0; i < 4; i++) {
+            tabPages[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
+            navBars[i].setBackground(pill(i == idx ? ACCENT : Color.TRANSPARENT, Color.TRANSPARENT, 999));
+            navLabels[i].setTextColor(i == idx ? INK : MUTED);
+            navLabels[i].setTypeface(null, i == idx ? Typeface.BOLD : Typeface.NORMAL);
+        }
+        lastDomainRenderSig = "";
+        lastBlockRenderSig = "";
+        renderAll();
+    }
+
+    private View buildHomeTab() {
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        LinearLayout page = pageCol();
+
+        // Compact hero card
+        LinearLayout hero = card(dp(18));
+        heroStateLine = text("Nodo desconectado", 12, MUTED, true);
+        hero.addView(heroStateLine);
+
+        LinearLayout heroRow = new LinearLayout(this);
+        heroRow.setOrientation(LinearLayout.HORIZONTAL);
+        heroRow.setGravity(Gravity.BOTTOM);
+        LinearLayout.LayoutParams hrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        hrLp.topMargin = dp(8);
+        heroRow.setLayoutParams(hrLp);
+
+        LinearLayout balCol = new LinearLayout(this);
+        balCol.setOrientation(LinearLayout.VERTICAL);
+        heroBalance = text("0.0 tokens", 28, INK, true);
+        balCol.addView(heroBalance);
+        heroHeight = text("Bloque #0 · 2 tokens / 20 min", 12, MUTED, false);
+        balCol.addView(heroHeight);
+        heroRow.addView(balCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        hero.addView(heroRow);
+
+        powerBtn = actionBtn("Conectar red + VPN", ACCENT, INK);
+        powerBtn.setOnClickListener(v -> toggleNode());
+        LinearLayout.LayoutParams pLp = marginTop(16);
+        hero.addView(powerBtn, pLp);
+        page.addView(hero);
+
+        // 2x2 metrics grid
+        LinearLayout r1 = rowGap(10);
+        LinearLayout cPeers = metricCard("Peers cifrados");
+        metricPeers = (TextView) cPeers.getChildAt(1);
+        LinearLayout cDomains = metricCard("Enlaces .chain");
+        metricDomains = (TextView) cDomains.getChildAt(1);
+        r1.addView(cPeers, halfLp(0, 5));
+        r1.addView(cDomains, halfLp(5, 0));
+        page.addView(r1, marginTop(12));
+
+        LinearLayout r2 = rowGap(10);
+        LinearLayout cMine = metricCard("Mineria");
+        metricMining = (TextView) cMine.getChildAt(1);
+        metricMiningSub = text("20 min por bloque", 11, MUTED, false);
+        cMine.addView(metricMiningSub);
+        LinearLayout cVps = metricCard("Rol VPS");
+        metricVps = (TextView) cVps.getChildAt(1);
+        r2.addView(cMine, halfLp(0, 5));
+        r2.addView(cVps, halfLp(5, 0));
+        page.addView(r2, marginTop(10));
+
+        // Segmented mode selector
+        LinearLayout segWrap = card(dp(12));
+        segWrap.addView(text("MODO DE OPERACION", 10, MUTED, true));
+        LinearLayout seg = new LinearLayout(this);
+        seg.setOrientation(LinearLayout.HORIZONTAL);
+        seg.setPadding(dp(3), dp(3), dp(3), dp(3));
+        seg.setBackground(pill(BG, BORDER, 10));
+        String[] modeLabels = {"Auto", "Ligero", "Minero"};
+        String[] modeKeys = {HybridModePolicy.MODE_AUTO, HybridModePolicy.MODE_LIGHT, HybridModePolicy.MODE_FULL};
+        for (int i = 0; i < 3; i++) {
+            final String mk = modeKeys[i];
+            TextView sb = text(modeLabels[i], 13, MUTED, true);
+            sb.setGravity(Gravity.CENTER);
+            sb.setPadding(dp(6), dp(9), dp(6), dp(9));
+            sb.setOnClickListener(v -> applyMode(mk));
+            segBtns[i] = sb;
+            seg.addView(sb, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        segWrap.addView(seg, marginTop(8));
+        page.addView(segWrap, marginTop(12));
+
+        // Single clean status footnote
+        statusFootnote = text("Listo para conectar.", 12, MUTED, false);
+        statusFootnote.setSingleLine(true);
+        statusFootnote.setEllipsize(TextUtils.TruncateAt.END);
+        page.addView(statusFootnote, marginTop(12));
+
+        sv.addView(page);
+        return sv;
+    }
+
+    private View buildDomainsTab() {
+        LinearLayout page = pageCol();
+
+        // Top search + publish row
+        LinearLayout topRow = new LinearLayout(this);
+        topRow.setOrientation(LinearLayout.HORIZONTAL);
+        topRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        domainSearch = new EditText(this);
+        domainSearch.setHint("Buscar .chain...");
+        domainSearch.setHintTextColor(MUTED);
+        domainSearch.setTextColor(INK);
+        domainSearch.setTextSize(14);
+        domainSearch.setSingleLine(true);
+        domainSearch.setPadding(dp(12), dp(10), dp(12), dp(10));
+        domainSearch.setBackground(pill(SURFACE, BORDER, 10));
+        domainSearch.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                domainFilter = s.toString().trim().toLowerCase();
+                domainPage = 0;
+                lastDomainRenderSig = "";
+                renderDomains();
             }
         });
-        cfgCard.addView(rg);
-        root.addView(cfgCard);
+        topRow.addView(domainSearch, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        // Primary controls
-        Button startBtn = button("Conectar red cifrada + VPN .chain", "#2563eb");
-        startBtn.setOnClickListener(v -> onStartClicked());
-        root.addView(startBtn);
+        TextView pubBtn = actionBtn("+ Publicar", ACCENT, INK);
+        pubBtn.setPadding(dp(14), dp(10), dp(14), dp(10));
+        pubBtn.setTextSize(13);
+        pubBtn.setOnClickListener(v -> showPublishDialog(null));
+        LinearLayout.LayoutParams pubLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pubLp.leftMargin = dp(8);
+        topRow.addView(pubBtn, pubLp);
+        page.addView(topRow);
 
-        Button pairBtn = button("Emparejar invitacion cifrada (chain://)", "#334155");
-        pairBtn.setOnClickListener(v -> showPairingDialog());
-        root.addView(pairBtn);
+        ScrollView listScroll = new ScrollView(this);
+        domainListContainer = new LinearLayout(this);
+        domainListContainer.setOrientation(LinearLayout.VERTICAL);
+        listScroll.addView(domainListContainer);
+        page.addView(listScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        ((LinearLayout.LayoutParams) listScroll.getLayoutParams()).topMargin = dp(10);
 
-        Button stopBtn = button("Detener VPN + Nodo", "#475569");
-        stopBtn.setOnClickListener(v -> {
-            Intent stop = new Intent(this, MiChainVpnService.class).setAction(MiChainVpnService.ACTION_STOP);
-            startService(stop);
-            toast("Deteniendo nodo...");
+        // Pagination footer
+        LinearLayout pager = pagerBar();
+        domainPrevBtn = pagerBtn("‹ Anterior");
+        domainPrevBtn.setOnClickListener(v -> {
+            if (domainPage > 0) {
+                domainPage--;
+                lastDomainRenderSig = "";
+                renderDomains();
+            }
         });
-        root.addView(stopBtn);
+        domainPageInfo = text("1 / 1", 12, MUTED, true);
+        domainPageInfo.setGravity(Gravity.CENTER);
+        domainNextBtn = pagerBtn("Siguiente ›");
+        domainNextBtn.setOnClickListener(v -> {
+            domainPage++;
+            lastDomainRenderSig = "";
+            renderDomains();
+        });
+        pager.addView(domainPrevBtn);
+        pager.addView(domainPageInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        pager.addView(domainNextBtn);
+        page.addView(pager, marginTop(8));
+        return page;
+    }
 
-        Button portalBtn = button("Abrir directorio local (127.0.0.1:4001)", "#0f766e");
+    private View buildBlocksTab() {
+        LinearLayout page = pageCol();
+
+        blocksMeta = text("Bloques · 20 min / 2 tokens", 13, MUTED, true);
+        page.addView(blocksMeta);
+
+        ScrollView sv = new ScrollView(this);
+        blockListContainer = new LinearLayout(this);
+        blockListContainer.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(blockListContainer);
+        LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
+        svLp.topMargin = dp(10);
+        page.addView(sv, svLp);
+
+        LinearLayout pager = pagerBar();
+        blockPrevBtn = pagerBtn("‹ Recientes");
+        blockPrevBtn.setOnClickListener(v -> {
+            if (blockPage > 0) {
+                blockPage--;
+                lastBlockRenderSig = "";
+                renderBlocks();
+            }
+        });
+        blockPageInfo = text("1 / 1", 12, MUTED, true);
+        blockPageInfo.setGravity(Gravity.CENTER);
+        blockNextBtn = pagerBtn("Anteriores ›");
+        blockNextBtn.setOnClickListener(v -> {
+            blockPage++;
+            lastBlockRenderSig = "";
+            renderBlocks();
+        });
+        pager.addView(blockPrevBtn);
+        pager.addView(blockPageInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        pager.addView(blockNextBtn);
+        page.addView(pager, marginTop(8));
+        return page;
+    }
+
+    private View buildWalletTab() {
+        ScrollView sv = new ScrollView(this);
+        LinearLayout page = pageCol();
+
+        LinearLayout idCard = card(dp(16));
+        idCard.addView(text("IDENTIDAD DEL NODO", 10, MUTED, true));
+        TextView nid = text(localWallet.nodeId, 15, INK, true);
+        nid.setTypeface(Typeface.MONOSPACE);
+        idCard.addView(nid, marginTop(6));
+        TextView addr = text(localWallet.address, 12, MUTED, false);
+        addr.setTypeface(Typeface.MONOSPACE);
+        idCard.addView(addr, marginTop(4));
+        TextView copyBtn = actionBtn("Copiar direccion wallet", SURFACE_ALT, INK);
+        copyBtn.setOnClickListener(v -> copyText("wallet", localWallet.address, "Wallet copiada"));
+        idCard.addView(copyBtn, marginTop(12));
+        page.addView(idCard);
+
+        LinearLayout secCard = card(dp(16));
+        secCard.addView(text("CLAVE PRIVADA LOCAL", 10, MUTED, true));
+        privKeyView = text("Oculta por seguridad.", 11, MUTED, false);
+        privKeyView.setTypeface(Typeface.MONOSPACE);
+        secCard.addView(privKeyView, marginTop(6));
+        TextView privBtn = actionBtn("Mostrar / ocultar clave", DANGER_SOFT, Color.parseColor("#FCA5A5"));
+        privBtn.setOnClickListener(v -> {
+            showPrivKey = !showPrivKey;
+            privKeyView.setText(showPrivKey ? localWallet.privateKey : "Oculta por seguridad.");
+            privKeyView.setTextColor(showPrivKey ? Color.parseColor("#FCA5A5") : MUTED);
+        });
+        secCard.addView(privBtn, marginTop(10));
+        page.addView(secCard, marginTop(12));
+
+        LinearLayout toolsCard = card(dp(16));
+        toolsCard.addView(text("CONEXION Y HERRAMIENTAS", 10, MUTED, true));
+        TextView pairBtn = actionBtn("Emparejar token cifrado (chain://)", SURFACE_ALT, INK);
+        pairBtn.setOnClickListener(v -> showPairingDialog());
+        toolsCard.addView(pairBtn, marginTop(10));
+
+        TextView portalBtn = actionBtn("Abrir visor local (127.0.0.1:4001)", SURFACE_ALT, INK);
         portalBtn.setOnClickListener(v -> {
             int port = MiChainVpnService.activeGatewayPort > 0 ? MiChainVpnService.activeGatewayPort : 4001;
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://127.0.0.1:" + port + "/")));
         });
-        root.addView(portalBtn);
+        toolsCard.addView(portalBtn, marginTop(8));
 
-        // Wallet identity card
-        LinearLayout wCard = card();
-        wCard.addView(label("IDENTIDAD DEL NODO", 11, "#94a3b8", true));
-        TextView walletText = label("Node ID: " + localWallet.nodeId + "\nWallet: " + localWallet.address,
-                12, "#e2e8f0", false);
-        walletText.setTypeface(Typeface.MONOSPACE);
-        wCard.addView(walletText);
+        toolsCard.addView(text("Si Chrome no abre http://www.chain, desactiva 'DNS privado' en Ajustes -> Red de Android.",
+                11, MUTED, false), marginTop(10));
+        toolsCard.addView(text("Mi-Chain Android v1.0.8 · Solo TLS cifrado", 11, MUTED, false), marginTop(4));
+        page.addView(toolsCard, marginTop(12));
 
-        Button copyBtn = button("Copiar direccion wallet", "#334155");
-        copyBtn.setOnClickListener(v -> copyText("wallet", localWallet.address, "Wallet copiada"));
-        wCard.addView(copyBtn);
-
-        privateKeyText = label("", 11, "#fca5a5", false);
-        privateKeyText.setTypeface(Typeface.MONOSPACE);
-        wCard.addView(privateKeyText);
-
-        Button privBtn = button("Mostrar / ocultar clave privada", "#7f1d1d");
-        privBtn.setOnClickListener(v -> {
-            showPrivateKey = !showPrivateKey;
-            renderPrivateKey();
-        });
-        wCard.addView(privBtn);
-        root.addView(wCard);
-
-        renderPrivateKey();
-        setContentView(scroll);
+        sv.addView(page);
+        return sv;
     }
 
-    private void showPairingDialog() {
-        EditText input = new EditText(this);
-        input.setHint("Pega token cifrado chain://...");
-        input.setSingleLine(true);
-        SharedPreferences p = getSharedPreferences(MiChainVpnService.PREFS_NAME, MODE_PRIVATE);
-        String current = p.getString(MiChainVpnService.KEY_PAIRING_TOKEN, "");
-        if (current.toLowerCase().startsWith("chain://") || current.toLowerCase().startsWith("wss://")) {
-            input.setText(current);
+    private void showPublishDialog(String prefillName) {
+        P2PNodeEngine eng = MiChainVpnService.activeEngine;
+        if (!MiChainVpnService.isRunning || eng == null) {
+            toast("Primero conecta el nodo en Inicio.");
+            return;
         }
 
+        ScrollView wrap = new ScrollView(this);
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(18), dp(10), dp(18), dp(10));
+        wrap.addView(form);
+
+        EditText nameIn = new EditText(this);
+        nameIn.setHint("ej: movil.chain");
+        nameIn.setSingleLine(true);
+        if (prefillName != null) nameIn.setText(prefillName);
+        form.addView(text("Dominio .chain", 12, MUTED, true));
+        form.addView(nameIn);
+
+        EditText titleIn = new EditText(this);
+        titleIn.setHint("Titulo opcional");
+        titleIn.setSingleLine(true);
+        form.addView(text("Titulo", 12, MUTED, true), marginTop(8));
+        form.addView(titleIn);
+
+        EditText bodyIn = new EditText(this);
+        bodyIn.setMinLines(5);
+        bodyIn.setGravity(Gravity.TOP | Gravity.START);
+        bodyIn.setText("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body style=\"background:#090c10;color:#f3f6fa;font-family:system-ui;padding:24px\"><h1>Hola desde mi movil</h1><p>Publicado y cifrado AES-256-GCM en Mi-Chain.</p></body></html>");
+        form.addView(text("Contenido HTML o texto", 12, MUTED, true), marginTop(8));
+        form.addView(bodyIn);
+
+        Switch pubSwitch = new Switch(this);
+        pubSwitch.setText("Publico (visible sin clave secreta)");
+        pubSwitch.setChecked(true);
+        form.addView(pubSwitch, marginTop(8));
+
+        double bal = eng.chain.getBalance(eng.wallet.address);
+        form.addView(text("Saldo actual: " + bal + " tokens (un registro cuesta ~0.05 tokens).", 11, MUTED, false), marginTop(6));
+
         new AlertDialog.Builder(this)
-                .setTitle("Emparejar red cifrada")
-                .setMessage("Solo se aceptan tokens cifrados chain:// o semillas TLS (wss://). Enlaces ws:// sin cifrar estan bloqueados.")
-                .setView(input)
-                .setPositiveButton("Guardar", (d, w) -> {
-                    String val = input.getText().toString().trim();
-                    if (!val.isEmpty() && !val.toLowerCase().startsWith("chain://") && !val.toLowerCase().startsWith("wss://")) {
-                        toast("Bloqueado: solo se acepta chain:// o wss:// cifrado.");
-                        return;
-                    }
-                    p.edit().putString(MiChainVpnService.KEY_PAIRING_TOKEN, val).apply();
-                    if (MiChainVpnService.isRunning) {
-                        launchVpnService(MiChainVpnService.ACTION_RECONNECT);
-                    }
-                    toast(val.isEmpty() ? "Usando semillas por defecto" : "Invitacion cifrada guardada");
+                .setTitle(prefillName != null ? "Actualizar " + prefillName : "Publicar enlace .chain")
+                .setView(wrap)
+                .setPositiveButton("Cifrar y enviar", (d, w) -> {
+                    String n = nameIn.getText().toString().trim();
+                    String t = titleIn.getText().toString().trim();
+                    String b = bodyIn.getText().toString();
+                    boolean pub = pubSwitch.isChecked();
+                    new Thread(() -> {
+                        try {
+                            P2PNodeEngine.PublishResult r = eng.publishDomain(n, t, b, pub);
+                            runOnUiThread(() -> {
+                                String msg = r.txType + " enviado para " + r.name
+                                        + " (gas: " + r.fee + ", peers: " + r.peersNotified + ")."
+                                        + "\nSe confirmara en el siguiente bloque.";
+                                new AlertDialog.Builder(this)
+                                        .setTitle("Enlace en cola")
+                                        .setMessage(pub ? msg : msg + "\n\nClave privada de lectura:\n" + r.encryptionKeyHex)
+                                        .setPositiveButton("OK", null)
+                                        .show();
+                                lastDomainRenderSig = "";
+                                renderAll();
+                            });
+                        } catch (Exception e) {
+                            runOnUiThread(() -> toast(e.getMessage() != null ? e.getMessage() : "Error publicando"));
+                        }
+                    }, "mi-chain-publish").start();
                 })
                 .setNegativeButton("Cancelar", null)
                 .show();
     }
 
-    private void onStartClicked() {
-        saveModePref();
+    private void showPairingDialog() {
+        EditText input = new EditText(this);
+        input.setHint("chain://... o wss://...");
+        input.setSingleLine(true);
+        SharedPreferences p = getSharedPreferences(MiChainVpnService.PREFS_NAME, MODE_PRIVATE);
+        String cur = p.getString(MiChainVpnService.KEY_PAIRING_TOKEN, "");
+        if (cur.toLowerCase().startsWith("chain://") || cur.toLowerCase().startsWith("wss://")) {
+            input.setText(cur);
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Emparejar red cifrada")
+                .setMessage("Solo se aceptan tokens chain:// o semillas TLS (wss://).")
+                .setView(input)
+                .setPositiveButton("Guardar", (d, w) -> {
+                    String val = input.getText().toString().trim();
+                    if (!val.isEmpty() && !val.toLowerCase().startsWith("chain://") && !val.toLowerCase().startsWith("wss://")) {
+                        toast("Bloqueado: solo se permite chain:// o wss://");
+                        return;
+                    }
+                    p.edit().putString(MiChainVpnService.KEY_PAIRING_TOKEN, val).apply();
+                    if (MiChainVpnService.isRunning) launchService(MiChainVpnService.ACTION_RECONNECT);
+                    toast("Configuracion guardada");
+                })
+                .setNegativeButton("Cancelar", null)
+                .show();
+    }
+
+    private void toggleNode() {
         if (MiChainVpnService.isRunning) {
-            launchVpnService(MiChainVpnService.ACTION_RECONNECT);
-            toast("Sincronizando red cifrada...");
+            startService(new Intent(this, MiChainVpnService.class).setAction(MiChainVpnService.ACTION_STOP));
+            toast("Deteniendo nodo...");
             return;
         }
         Intent prep = VpnService.prepare(this);
-        if (prep != null) {
-            startActivityForResult(prep, REQ_VPN);
-        } else {
-            launchVpnService(MiChainVpnService.ACTION_START);
-        }
+        if (prep != null) startActivityForResult(prep, REQ_VPN);
+        else launchService(MiChainVpnService.ACTION_START);
     }
 
-    private void launchVpnService(String action) {
-        Intent start = new Intent(this, MiChainVpnService.class).setAction(action);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(start);
-        } else {
-            startService(start);
-        }
-    }
-
-    private void loadPrefs() {
-        SharedPreferences p = getSharedPreferences(MiChainVpnService.PREFS_NAME, MODE_PRIVATE);
-        String mode = p.getString(MiChainVpnService.KEY_HYBRID_MODE, HybridModePolicy.MODE_AUTO);
-        if (HybridModePolicy.MODE_LIGHT.equals(mode)) modeLight.setChecked(true);
-        else if (HybridModePolicy.MODE_FULL.equals(mode)) modeFull.setChecked(true);
-        else modeAuto.setChecked(true);
-    }
-
-    private void saveModePref() {
-        String mode = modeLight.isChecked() ? HybridModePolicy.MODE_LIGHT
-                : modeFull.isChecked() ? HybridModePolicy.MODE_FULL : HybridModePolicy.MODE_AUTO;
+    private void applyMode(String mode) {
+        selectedMode = mode;
         getSharedPreferences(MiChainVpnService.PREFS_NAME, MODE_PRIVATE).edit()
-                .putString(MiChainVpnService.KEY_HYBRID_MODE, mode)
-                .apply();
+                .putString(MiChainVpnService.KEY_HYBRID_MODE, mode).apply();
+        updateSegmentUi();
+        if (MiChainVpnService.isRunning) {
+            launchService(MiChainVpnService.ACTION_RECONNECT);
+        }
+    }
+
+    private void updateSegmentUi() {
+        String[] keys = {HybridModePolicy.MODE_AUTO, HybridModePolicy.MODE_LIGHT, HybridModePolicy.MODE_FULL};
+        for (int i = 0; i < 3; i++) {
+            boolean active = keys[i].equals(selectedMode);
+            segBtns[i].setBackground(pill(active ? SURFACE_ALT : Color.TRANSPARENT, active ? BORDER : Color.TRANSPARENT, 8));
+            segBtns[i].setTextColor(active ? INK : MUTED);
+        }
+    }
+
+    private void launchService(String action) {
+        Intent start = new Intent(this, MiChainVpnService.class).setAction(action);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) startForegroundService(start);
+        else startService(start);
     }
 
     @SuppressWarnings("unchecked")
-    private void renderStatus() {
-        if (!MiChainVpnService.isRunning || MiChainVpnService.activeSnapshot == null) {
-            statusText.setText("Estado: Detenido");
-            statusText.setTextColor(Color.parseColor("#94a3b8"));
-            statsText.setText("Pulsa 'Conectar red cifrada + VPN .chain' para ver bloques y enlaces.");
-            diagText.setText("Red cifrada inactiva.");
-            blocksText.setText("Secuencia: esperando inicio.");
-            renderRoutes(null);
+    private void renderAll() {
+        updateSegmentUi();
+        boolean running = MiChainVpnService.isRunning && MiChainVpnService.activeSnapshot != null;
+        if (!running) {
+            setDotColor(MUTED);
+            modePill.setText("OFF");
+            modePill.setTextColor(MUTED);
+            heroStateLine.setText("Nodo desconectado");
+            heroStateLine.setTextColor(MUTED);
+            heroBalance.setText("0.0 tokens");
+            heroHeight.setText("Pulsa Conectar para sincronizar");
+            metricPeers.setText("0");
+            metricDomains.setText("0");
+            metricMining.setText("Inactiva");
+            metricMiningSub.setText("20 min por bloque");
+            metricVps.setText("Inactivo");
+            statusFootnote.setText("Solo TLS cifrado · Auto-descubrimiento Wi-Fi.");
+            powerBtn.setText("Conectar red + VPN");
+            powerBtn.setBackground(pill(ACCENT, Color.TRANSPARENT, 10));
+            if (activeTab == 1) renderDomains();
+            if (activeTab == 2) renderBlocks();
             return;
         }
+
         Map<String, Object> snap = MiChainVpnService.activeSnapshot;
         Map<String, Object> mode = (Map<String, Object>) snap.get("mode");
         boolean mining = mode != null && Boolean.TRUE.equals(mode.get("miningAllowed"));
-        String countdown = String.valueOf(snap.get("nextBlockCountdown"));
-        String intervalLabel = String.valueOf(snap.get("blockIntervalLabel"));
+        String reasonRaw = mode != null ? String.valueOf(mode.get("reason")) : "";
+        String mStateRaw = String.valueOf(snap.get("miningState"));
+        String countdown = computeSmoothCountdown(snap);
+        int batPct = snap.get("batteryPct") instanceof Number ? ((Number) snap.get("batteryPct")).intValue() : -1;
+        String batStr = batPct >= 0 ? " " + batPct + "%" : "";
 
+        setDotColor(mining ? GREEN : ACCENT);
+        modePill.setText(mining ? "MINERO" : "LIGERO");
+        modePill.setTextColor(mining ? GREEN : ACCENT);
+
+        heroStateLine.setText(mining ? "Activo · Completo y minando" : "Activo · Modo ligero (.chain)");
+        heroStateLine.setTextColor(mining ? GREEN : ACCENT);
+        heroBalance.setText(snap.get("balance") + " tokens");
+        heroHeight.setText("Bloque #" + snap.get("chainHeight") + " · prox #" + snap.get("nextBlockIndex") + " en " + countdown);
+
+        metricPeers.setText(String.valueOf(snap.get("peerCount")));
+        metricDomains.setText(String.valueOf(snap.get("publicDomainCount")));
+
+        if ("hashing".equals(mStateRaw)) {
+            metricMining.setText("Minando");
+            metricMiningSub.setText(snap.get("hashRateHps") + " H/s");
+        } else if ("waiting_interval".equals(mStateRaw)) {
+            metricMining.setText("En espera");
+            metricMiningSub.setText("Prox: " + countdown);
+        } else if ("ready".equals(mStateRaw)) {
+            metricMining.setText("Lista");
+            metricMiningSub.setText("Bloque #" + snap.get("nextBlockIndex"));
+        } else if ("configured_light".equals(reasonRaw)) {
+            metricMining.setText("Pausada");
+            metricMiningSub.setText("Solo Ligero");
+        } else if ("mobile_on_battery".equals(reasonRaw)) {
+            metricMining.setText("En espera");
+            metricMiningSub.setText("Conecta cargador" + batStr);
+        } else if ("mobile_metered_network".equals(reasonRaw)) {
+            metricMining.setText("En espera");
+            metricMiningSub.setText("Usa Wi-Fi");
+        } else {
+            metricMining.setText("Pausada");
+            metricMiningSub.setText("Bateria/datos" + batStr);
+        }
+
+        Map<String, Object> vps = (Map<String, Object>) snap.get("vps");
+        String vpsLabel = "En espera";
+        if (vps != null) {
+            String r = String.valueOf(vps.get("selfRole"));
+            if ("PRIMARY_VPS".equals(r)) vpsLabel = "Primario #1/" + vps.get("poolSize");
+            else if ("ROTATING_VPS".equals(r)) vpsLabel = "Turno #" + vps.get("selfRank") + "/" + vps.get("poolSize");
+        }
+        metricVps.setText(vpsLabel);
+        statusFootnote.setText(String.valueOf(snap.get("lastEvent")));
+
+        powerBtn.setText("Detener nodo + VPN");
+        powerBtn.setBackground(pill(DANGER_SOFT, DANGER, 10));
+
+        if (activeTab == 1) renderDomains();
+        if (activeTab == 2) renderBlocks();
+    }
+
+    @SuppressWarnings("unchecked")
+    private void renderDomains() {
+        List<Map<String, Object>> all = new ArrayList<>();
+        Map<String, Object> snap = MiChainVpnService.activeSnapshot;
+        if (snap != null && snap.get("publicDomains") instanceof List) {
+            for (Object o : (List<Object>) snap.get("publicDomains")) {
+                if (!(o instanceof Map)) continue;
+                Map<String, Object> d = (Map<String, Object>) o;
+                String name = JsonCodec.getString(d, "name", "");
+                if (!domainFilter.isEmpty() && !name.toLowerCase().contains(domainFilter)) continue;
+                all.add(d);
+            }
+        }
+        int totalPages = Math.max(1, (all.size() + DOMAINS_PER_PAGE - 1) / DOMAINS_PER_PAGE);
+        if (domainPage >= totalPages) domainPage = totalPages - 1;
+        int start = domainPage * DOMAINS_PER_PAGE;
+        int end = Math.min(all.size(), start + DOMAINS_PER_PAGE);
+
+        String sig = domainPage + ":" + totalPages + ":" + domainFilter + ":" + expandedDomain + ":" + all.size() + ":"
+                + (snap != null ? snap.get("chainHeight") : 0);
+        if (sig.equals(lastDomainRenderSig)) return;
+        lastDomainRenderSig = sig;
+
+        domainPageInfo.setText((domainPage + 1) + " / " + totalPages + " (" + all.size() + ")");
+        domainPrevBtn.setTextColor(domainPage > 0 ? INK : BORDER);
+        domainNextBtn.setTextColor(domainPage + 1 < totalPages ? INK : BORDER);
+
+        domainListContainer.removeAllViews();
+        if (all.isEmpty()) {
+            LinearLayout empty = card(dp(18));
+            empty.addView(text("Sin enlaces .chain todavia", 14, INK, true));
+            empty.addView(text("Sincroniza con tu PC o pulsa + Publicar para crear tu propio enlace desde el movil.",
+                    12, MUTED, false), marginTop(4));
+            domainListContainer.addView(empty);
+            return;
+        }
+
+        int port = MiChainVpnService.activeGatewayPort > 0 ? MiChainVpnService.activeGatewayPort : 4001;
+        for (int i = start; i < end; i++) {
+            Map<String, Object> d = all.get(i);
+            String name = JsonCodec.getString(d, "name", "");
+            long blk = JsonCodec.getLong(d, "blockIndex", 0L);
+            String hash = JsonCodec.getString(d, "contentHash", "");
+            String hShort = hash.length() > 14 ? hash.substring(0, 14) + "…" : hash;
+            boolean isMine = JsonCodec.getBoolean(d, "isMine", false);
+            boolean expanded = name.equals(expandedDomain);
+
+            LinearLayout row = card(dp(12));
+            LinearLayout head = new LinearLayout(this);
+            head.setOrientation(LinearLayout.HORIZONTAL);
+            head.setGravity(Gravity.CENTER_VERTICAL);
+            TextView title = text(name, 15, INK, true);
+            head.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            head.addView(text("#" + blk + (isMine ? " · tuyo" : "") + (expanded ? "  ▴" : "  ▾"), 12, MUTED, true));
+            head.setOnClickListener(v -> {
+                expandedDomain = expanded ? null : name;
+                lastDomainRenderSig = "";
+                renderDomains();
+            });
+            row.addView(head);
+
+            if (expanded) {
+                TextView meta = text("http://" + name + "/\n/ver/" + name + "  ·  " + hShort, 11, MUTED, false);
+                meta.setTypeface(Typeface.MONOSPACE);
+                row.addView(meta, marginTop(8));
+
+                LinearLayout btns = rowGap(8);
+                TextView openBtn = actionBtn("Abrir", ACCENT, INK);
+                openBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+                openBtn.setTextSize(12);
+                openBtn.setOnClickListener(v ->
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://" + name + "/"))));
+                btns.addView(openBtn, halfLp(0, 4));
+
+                if (isMine) {
+                    TextView editBtn = actionBtn("Editar", SURFACE_ALT, INK);
+                    editBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+                    editBtn.setTextSize(12);
+                    editBtn.setOnClickListener(v -> showPublishDialog(name));
+                    btns.addView(editBtn, halfLp(4, 0));
+                } else {
+                    String baseName = name.endsWith(".chain") ? name.substring(0, name.length() - 6) : name;
+                    String cmd = "chain-publica " + name + " --file \"$env:USERPROFILE\\Desktop\\" + baseName + ".html\"";
+                    TextView copyBtn = actionBtn("Copiar cmd", SURFACE_ALT, INK);
+                    copyBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
+                    copyBtn.setTextSize(12);
+                    copyBtn.setOnClickListener(v -> copyText("cmd-" + name, cmd, "Comando copiado"));
+                    btns.addView(copyBtn, halfLp(4, 0));
+                }
+                row.addView(btns, marginTop(10));
+            }
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.bottomMargin = dp(8);
+            domainListContainer.addView(row, rlp);
+        }
+    }
+
+    private void renderBlocks() {
+        P2PNodeEngine eng = MiChainVpnService.activeEngine;
+        int totalBlocks = eng != null ? eng.chain.getHeaderHeight() + 1 : 1;
+        int totalPages = Math.max(1, (totalBlocks + BLOCKS_PER_PAGE - 1) / BLOCKS_PER_PAGE);
+        if (blockPage >= totalPages) blockPage = totalPages - 1;
+
+        String countdown = MiChainVpnService.activeSnapshot != null
+                ? computeSmoothCountdown(MiChainVpnService.activeSnapshot) : "listo ahora";
+        blocksMeta.setText("Altura #" + (totalBlocks - 1) + "  ·  Prox bloque: " + countdown);
+
+        String sig = blockPage + ":" + totalBlocks + ":" + expandedBlockIndex;
+        if (sig.equals(lastBlockRenderSig)) return;
+        lastBlockRenderSig = sig;
+
+        blockPageInfo.setText((blockPage + 1) + " / " + totalPages);
+        blockPrevBtn.setTextColor(blockPage > 0 ? INK : BORDER);
+        blockNextBtn.setTextColor(blockPage + 1 < totalPages ? INK : BORDER);
+
+        blockListContainer.removeAllViews();
+        if (eng == null) {
+            LinearLayout empty = card(dp(18));
+            empty.addView(text("Conecta el nodo para explorar bloques.", 13, MUTED, false));
+            blockListContainer.addView(empty);
+            return;
+        }
+
+        List<Map<String, Object>> pageItems = eng.getBlocksPage(blockPage * BLOCKS_PER_PAGE, BLOCKS_PER_PAGE);
+        SimpleDateFormat fmt = new SimpleDateFormat("HH:mm:ss", Locale.US);
+        for (Map<String, Object> b : pageItems) {
+            long idx = JsonCodec.getLong(b, "index", 0L);
+            String hash = JsonCodec.getString(b, "hash", "");
+            String hShort = hash.length() > 10 ? hash.substring(0, 10) + "…" : hash;
+            String who = JsonCodec.getString(b, "minerLabel", "Otro nodo");
+            long ts = JsonCodec.getLong(b, "timestamp", 0L);
+            String timeStr = idx == 0L ? "Genesis" : fmt.format(new Date(ts));
+            boolean expanded = idx == expandedBlockIndex;
+
+            LinearLayout row = card(dp(12));
+            LinearLayout head = new LinearLayout(this);
+            head.setOrientation(LinearLayout.HORIZONTAL);
+            head.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView num = text("#" + idx, 14, INK, true);
+            num.setTypeface(Typeface.MONOSPACE);
+            head.addView(num, new LinearLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.WRAP_CONTENT));
+            head.addView(text(who, 13, "Tu movil".equals(who) ? GREEN : MUTED, false),
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            head.addView(text(timeStr + (expanded ? "  ▴" : "  ▾"), 11, MUTED, false));
+            head.setOnClickListener(v -> {
+                expandedBlockIndex = expanded ? -1L : idx;
+                lastBlockRenderSig = "";
+                renderBlocks();
+            });
+            row.addView(head);
+
+            if (expanded) {
+                TextView detail = text(
+                        "Hash: " + hShort + "  ·  Tx: " + JsonCodec.getLong(b, "txCount", 0L)
+                                + "\nNonce: " + JsonCodec.getLong(b, "nonce", 0L)
+                                + "  ·  Dif: " + JsonCodec.getLong(b, "difficulty", 0L)
+                                + "  ·  v" + JsonCodec.getLong(b, "headerVersion", 1L),
+                        11, MUTED, false);
+                detail.setTypeface(Typeface.MONOSPACE);
+                row.addView(detail, marginTop(8));
+            }
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.bottomMargin = dp(7);
+            blockListContainer.addView(row, rlp);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private String computeSmoothCountdown(Map<String, Object> snap) {
+        String countdown = String.valueOf(snap.get("nextBlockCountdown"));
         List<Object> recents = (List<Object>) snap.get("recentBlocks");
         if (recents != null && !recents.isEmpty() && recents.get(0) instanceof Map) {
             Map<String, Object> latest = (Map<String, Object>) recents.get(0);
@@ -336,248 +908,118 @@ public final class MainActivity extends Activity {
             long interval = snap.get("blockIntervalMs") instanceof Number
                     ? ((Number) snap.get("blockIntervalMs")).longValue() : ChainCore.DEFAULT_BLOCK_INTERVAL_MS;
             if (idx >= 1L && interval > 0L) {
-                countdown = ChainCore.formatDurationMs(Math.max(0L, (ts + interval) - System.currentTimeMillis()));
+                return ChainCore.formatDurationMs(Math.max(0L, (ts + interval) - System.currentTimeMillis()));
             }
         }
-
-        String mStateRaw = String.valueOf(snap.get("miningState"));
-        String reasonRaw = mode != null ? String.valueOf(mode.get("reason")) : "";
-        String batStr = snap.get("batteryPct") instanceof Number && ((Number) snap.get("batteryPct")).intValue() >= 0
-                ? " (" + ((Number) snap.get("batteryPct")).intValue() + "%)" : "";
-        String mState;
-        if ("hashing".equals(mStateRaw)) mState = "Minando ahora (" + snap.get("hashRateHps") + " H/s)";
-        else if ("waiting_interval".equals(mStateRaw)) mState = "Activa (esperando " + countdown + ")";
-        else if ("waiting_sync".equals(mStateRaw)) mState = "Sincronizando cadena...";
-        else if ("ready".equals(mStateRaw)) mState = "Lista para minar #" + snap.get("nextBlockIndex");
-        else if ("configured_light".equals(reasonRaw)) mState = "Pausada (elegiste Solo Ligero)";
-        else if ("mobile_on_battery".equals(reasonRaw)) mState = "En espera: conecta el cargador" + batStr;
-        else if ("mobile_metered_network".equals(reasonRaw)) mState = "En espera: conectate a Wi-Fi";
-        else if ("mobile_battery_and_metered".equals(reasonRaw)) mState = "En espera: bateria + datos" + batStr;
-        else mState = "Pausada (modo ligero)";
-
-        Map<String, Object> vps = (Map<String, Object>) snap.get("vps");
-        String vpsRole = "configured_light".equals(reasonRaw)
-                ? "En espera (Solo Ligero)"
-                : ("mobile_on_battery".equals(reasonRaw)
-                    ? "En espera (cargador desconectado" + batStr + ")"
-                    : "En espera (al cargar + Wi-Fi eres VPS)");
-        if (vps != null) {
-            String r = String.valueOf(vps.get("selfRole"));
-            Object pool = vps.get("poolSize");
-            Object rank = vps.get("selfRank");
-            if ("PRIMARY_VPS".equals(r)) vpsRole = "PRIMARY_VPS (turno #1/" + pool + ")";
-            else if ("ROTATING_VPS".equals(r)) vpsRole = "ROTATING_VPS (turno #" + rank + "/" + pool + ")";
-        }
-
-        statusText.setText(mining ? "Activo · COMPLETO + MINERO + VPS" : "Activo · MODO LIGERO (.chain DNS)");
-        statusText.setTextColor(Color.parseColor(mining ? "#4ade80" : "#38bdf8"));
-        statsText.setText(
-                "Peers:     " + snap.get("peerCount") + " (canal cifrado TLS pineado)\n"
-                        + "Rol VPS:   " + vpsRole + "\n"
-                        + "Enlaces:   " + snap.get("publicDomainCount") + " .chain verificados\n"
-                        + "Cadena:    Bloque #" + snap.get("chainHeight") + " (minados aqui: " + snap.get("blocksMined") + ")\n"
-                        + "Saldo:     " + snap.get("balance") + " tokens (2/bloque)\n"
-                        + "Cadencia:  " + intervalLabel + " | Prox #" + snap.get("nextBlockIndex") + ": " + countdown + "\n"
-                        + "Mineria:   " + mState
-        );
-
-        diagText.setText("Estado: " + snap.get("lastEvent"));
-
-        StringBuilder bs = new StringBuilder();
-        if (recents != null && !recents.isEmpty()) {
-            for (Object o : recents) {
-                if (!(o instanceof Map)) continue;
-                Map<String, Object> b = (Map<String, Object>) o;
-                String h = String.valueOf(b.get("hash"));
-                if (h.length() > 10) h = h.substring(0, 10) + "..";
-                String who = String.valueOf(b.get("minerLabel"));
-                if (bs.length() > 0) bs.append('\n');
-                bs.append("#").append(b.get("index"))
-                        .append(" · ").append(who)
-                        .append(" · ").append(h)
-                        .append(" (tx=").append(b.get("txCount")).append(")");
-            }
-        } else {
-            bs.append("#0 Genesis");
-        }
-        blocksText.setText(bs.toString());
-        renderRoutes((List<Object>) snap.get("publicDomains"));
+        return countdown;
     }
 
-    @SuppressWarnings("unchecked")
-    private void renderRoutes(List<Object> domains) {
-        if (routesContainer == null) return;
-        StringBuilder sig = new StringBuilder();
-        if (domains != null) {
-            for (Object o : domains) {
-                if (!(o instanceof Map)) continue;
-                Map<String, Object> d = (Map<String, Object>) o;
-                sig.append(d.get("name")).append(':').append(d.get("blockIndex"))
-                        .append(':').append(d.get("contentHash")).append('|');
-            }
-        }
-        String newSig = sig.toString();
-        if (newSig.equals(lastRoutesSignature) && routesContainer.getChildCount() > 0) {
-            return;
-        }
-        lastRoutesSignature = newSig;
-        routesContainer.removeAllViews();
-
-        if (domains == null || domains.isEmpty()) {
-            routesContainer.addView(label(
-                    "Sin enlaces .chain sincronizados aun. Cuando la red cifrada tenga nodos semilla conectados, apareceran aqui automaticamente.",
-                    12, "#94a3b8", false));
-            return;
-        }
-
-        int port = MiChainVpnService.activeGatewayPort > 0 ? MiChainVpnService.activeGatewayPort : 4001;
-        for (Object o : domains) {
-            if (!(o instanceof Map)) continue;
-            Map<String, Object> d = (Map<String, Object>) o;
-            String name = String.valueOf(d.get("name"));
-            String blk = String.valueOf(d.get("blockIndex"));
-            String hash = String.valueOf(d.get("contentHash"));
-            String hashShort = hash.length() > 14 ? hash.substring(0, 14) + "..." : hash;
-            String baseName = name.endsWith(".chain") ? name.substring(0, name.length() - 6) : name;
-            String pcCmd = "chain-publica " + name + " --file \"$env:USERPROFILE\\Desktop\\" + baseName + ".html\" --title \"" + name + "\"";
-
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.VERTICAL);
-            int rp = dp(10);
-            row.setPadding(rp, rp, rp, rp);
-            GradientDrawable rbg = new GradientDrawable();
-            rbg.setColor(Color.parseColor("#0f172a"));
-            rbg.setCornerRadius(dp(8));
-            rbg.setStroke(dp(1), Color.parseColor("#334155"));
-            row.setBackground(rbg);
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.topMargin = dp(8);
-            row.setLayoutParams(rlp);
-
-            row.addView(label(name + "  ·  Bloque #" + blk, 14, "#38bdf8", true));
-            TextView meta = label(
-                    "URL:    http://" + name + "/\n"
-                            + "Local:  http://127.0.0.1:" + port + "/ver/" + name + "\n"
-                            + "Hash:   " + hashShort,
-                    11, "#cbd5e1", false);
-            meta.setTypeface(Typeface.MONOSPACE);
-            row.addView(meta);
-
-            LinearLayout btns = new LinearLayout(this);
-            btns.setOrientation(LinearLayout.HORIZONTAL);
-            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            blp.topMargin = dp(6);
-            btns.setLayoutParams(blp);
-
-            Button openBtn = smallButton("Abrir", "#0284c7");
-            openBtn.setOnClickListener(v ->
-                    startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://" + name + "/"))));
-            LinearLayout.LayoutParams leftLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            leftLp.rightMargin = dp(6);
-            openBtn.setLayoutParams(leftLp);
-
-            Button copyCmdBtn = smallButton("Copiar cmd PC", "#334155");
-            copyCmdBtn.setOnClickListener(v -> copyText("cmd-" + name, pcCmd, "Comando de " + name + " copiado"));
-            LinearLayout.LayoutParams rightLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f);
-            copyCmdBtn.setLayoutParams(rightLp);
-
-            btns.addView(openBtn);
-            btns.addView(copyCmdBtn);
-            row.addView(btns);
-            routesContainer.addView(row);
-        }
+    private void setDotColor(int color) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(color);
+        statusDot.setBackground(d);
     }
 
-    private void copyText(String label, String text, String toastMsg) {
+    private LinearLayout pageCol() {
+        LinearLayout ll = new LinearLayout(this);
+        ll.setOrientation(LinearLayout.VERTICAL);
+        ll.setPadding(dp(16), dp(14), dp(16), dp(14));
+        return ll;
+    }
+
+    private LinearLayout card(int pad) {
+        LinearLayout ll = new LinearLayout(this);
+        ll.setOrientation(LinearLayout.VERTICAL);
+        ll.setPadding(pad, pad, pad, pad);
+        ll.setBackground(pill(SURFACE, BORDER, 12));
+        return ll;
+    }
+
+    private LinearLayout metricCard(String label) {
+        LinearLayout c = card(dp(13));
+        c.addView(text(label.toUpperCase(Locale.US), 10, MUTED, true));
+        c.addView(text("—", 16, INK, true), marginTop(6));
+        return c;
+    }
+
+    private LinearLayout pagerBar() {
+        LinearLayout ll = new LinearLayout(this);
+        ll.setOrientation(LinearLayout.HORIZONTAL);
+        ll.setGravity(Gravity.CENTER_VERTICAL);
+        ll.setPadding(dp(8), dp(6), dp(8), dp(6));
+        ll.setBackground(pill(SURFACE, BORDER, 10));
+        return ll;
+    }
+
+    private TextView pagerBtn(String label) {
+        TextView tv = text(label, 12, MUTED, true);
+        tv.setPadding(dp(10), dp(6), dp(10), dp(6));
+        return tv;
+    }
+
+    private TextView actionBtn(String label, int bgColor, int fgColor) {
+        TextView tv = text(label, 14, fgColor, true);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(14), dp(12), dp(14), dp(12));
+        tv.setBackground(pill(bgColor, bgColor == SURFACE_ALT ? BORDER : Color.TRANSPARENT, 10));
+        return tv;
+    }
+
+    private TextView text(String s, float sp, int color, boolean bold) {
+        TextView tv = new TextView(this);
+        tv.setText(s);
+        tv.setTextSize(sp);
+        tv.setTextColor(color);
+        if (bold) tv.setTypeface(null, Typeface.BOLD);
+        return tv;
+    }
+
+    private View divider() {
+        View v = new View(this);
+        v.setBackgroundColor(BORDER);
+        v.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+        return v;
+    }
+
+    private LinearLayout rowGap(int gapDp) {
+        LinearLayout ll = new LinearLayout(this);
+        ll.setOrientation(LinearLayout.HORIZONTAL);
+        return ll;
+    }
+
+    private LinearLayout.LayoutParams halfLp(int leftDp, int rightDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        lp.leftMargin = dp(leftDp);
+        lp.rightMargin = dp(rightDp);
+        return lp;
+    }
+
+    private LinearLayout.LayoutParams marginTop(int topDp) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(topDp);
+        return lp;
+    }
+
+    private GradientDrawable pill(int fill, int stroke, int radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(fill);
+        g.setCornerRadius(dp(radiusDp));
+        if (stroke != Color.TRANSPARENT) g.setStroke(1, stroke);
+        return g;
+    }
+
+    private void copyText(String label, String value, String toastMsg) {
         ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
         if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText(label, text));
+            cm.setPrimaryClip(ClipData.newPlainText(label, value));
             toast(toastMsg);
         }
     }
 
-    private void renderPrivateKey() {
-        if (showPrivateKey) {
-            privateKeyText.setText("SECRETA (nunca la compartas):\n" + localWallet.privateKey);
-        } else {
-            privateKeyText.setText("Clave privada oculta por seguridad.");
-        }
-    }
-
-    private LinearLayout card() {
-        LinearLayout ll = new LinearLayout(this);
-        ll.setOrientation(LinearLayout.VERTICAL);
-        int p = dp(14);
-        ll.setPadding(p, p, p, p);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#1e293b"));
-        bg.setCornerRadius(dp(12));
-        bg.setStroke(dp(1), Color.parseColor("#334155"));
-        ll.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(14);
-        ll.setLayoutParams(lp);
-        return ll;
-    }
-
-    private TextView label(String text, float sp, String hexColor, boolean bold) {
-        TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextSize(sp);
-        tv.setTextColor(Color.parseColor(hexColor));
-        if (bold) tv.setTypeface(null, Typeface.BOLD);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(6);
-        tv.setLayoutParams(lp);
-        return tv;
-    }
-
-    private RadioButton radio(String text) {
-        RadioButton rb = new RadioButton(this);
-        rb.setText(text);
-        rb.setTextColor(Color.parseColor("#e2e8f0"));
-        rb.setTextSize(13);
-        return rb;
-    }
-
-    private Button button(String text, String hexBg) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setTextColor(Color.WHITE);
-        b.setGravity(Gravity.CENTER);
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor(hexBg));
-        bg.setCornerRadius(dp(10));
-        b.setBackground(bg);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(12);
-        b.setLayoutParams(lp);
-        return b;
-    }
-
-    private Button smallButton(String text, String hexBg) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setTextSize(12);
-        b.setTextColor(Color.WHITE);
-        b.setGravity(Gravity.CENTER);
-        b.setPadding(dp(8), dp(6), dp(8), dp(6));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor(hexBg));
-        bg.setCornerRadius(dp(8));
-        b.setBackground(bg);
-        return b;
-    }
-
-    private int dp(int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
     private void toast(String msg) {

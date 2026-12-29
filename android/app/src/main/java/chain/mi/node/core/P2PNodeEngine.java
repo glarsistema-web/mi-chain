@@ -1030,6 +1030,178 @@ public final class P2PNodeEngine {
         return chain.resolveName(norm);
     }
 
+    public static final class PublishResult {
+        public final String name;
+        public final String txType;
+        public final String txId;
+        public final String contentHash;
+        public final String encryptionKeyHex;
+        public final double fee;
+        public final int peersNotified;
+
+        PublishResult(String name, String txType, String txId, String contentHash,
+                      String encryptionKeyHex, double fee, int peersNotified) {
+            this.name = name;
+            this.txType = txType;
+            this.txId = txId;
+            this.contentHash = contentHash;
+            this.encryptionKeyHex = encryptionKeyHex;
+            this.fee = fee;
+            this.peersNotified = peersNotified;
+        }
+    }
+
+    /**
+     * Encrypts HTML/text locally with AES-256-GCM, chunks at 64 KB with SHA-256,
+     * builds & hashes the manifest identically to storage.js, signs REGISTER_NAME
+     * or UPDATE_NAME with this wallet's ECDSA secp256k1 key, caches locally, and
+     * broadcasts NEW_MANIFEST + NEW_CHUNK + NEW_TX to connected full peers.
+     */
+    public PublishResult publishDomain(String rawName, String title, String htmlOrText, boolean isPublic) {
+        if (rawName == null) throw new IllegalArgumentException("Escribe un nombre .chain");
+        String norm = rawName.trim().toLowerCase();
+        if (!norm.contains(".")) norm = norm + ".chain";
+        if (!ChainCore.isValidVirtualName(norm)) {
+            throw new IllegalArgumentException("Nombre .chain invalido: " + norm);
+        }
+        if (htmlOrText == null || htmlOrText.trim().isEmpty()) {
+            throw new IllegalArgumentException("El contenido no puede estar vacio");
+        }
+
+        // Check existing ownership on confirmed state
+        Map<String, Object> existing = resolveNameRecord(norm);
+        String txType = "REGISTER_NAME";
+        if (existing != null) {
+            String owner = JsonCodec.getString(existing, "owner", "");
+            if (!owner.equals(wallet.address)) {
+                throw new IllegalStateException("Ese dominio ya pertenece a otra wallet (" + owner.substring(0, Math.min(10, owner.length())) + "...)");
+            }
+            txType = "UPDATE_NAME";
+        }
+
+        byte[] plainBytes = htmlOrText.getBytes(StandardCharsets.UTF_8);
+        String originalHash = CryptoUtil.sha256Hex(plainBytes);
+        String keyHex = CryptoUtil.randomHex(32);
+        CryptoUtil.AesGcmResult enc = CryptoUtil.encryptAesGcm(plainBytes, keyHex);
+        String encryptedHash = CryptoUtil.sha256Hex(enc.ciphertext);
+
+        List<Object> chunkEntries = new ArrayList<>();
+        List<byte[]> chunkBuffers = new ArrayList<>();
+        int chunkSize = ChainCore.DEFAULT_CHUNK_SIZE;
+        int idx = 0;
+        for (int off = 0; off < enc.ciphertext.length; off += chunkSize) {
+            int end = Math.min(off + chunkSize, enc.ciphertext.length);
+            byte[] part = new byte[end - off];
+            System.arraycopy(enc.ciphertext, off, part, 0, part.length);
+            String chHash = CryptoUtil.sha256Hex(part);
+            Map<String, Object> ce = JsonCodec.obj();
+            ce.put("index", (long) idx++);
+            ce.put("hash", chHash);
+            ce.put("size", (long) part.length);
+            chunkEntries.add(ce);
+            chunkBuffers.add(part);
+        }
+
+        String baseName = norm.endsWith(".chain") ? norm.substring(0, norm.length() - 6) : norm;
+        String safeFile = baseName.replaceAll("[^a-z0-9._-]", "_") + ".html";
+        Map<String, Object> manifest = JsonCodec.obj();
+        manifest.put("version", 1L);
+        manifest.put("fileName", safeFile);
+        manifest.put("algorithm", "aes-256-gcm");
+        manifest.put("iv", enc.ivHex);
+        manifest.put("authTag", enc.authTagHex);
+        manifest.put("originalSize", (long) plainBytes.length);
+        manifest.put("originalHash", originalHash);
+        manifest.put("encryptedSize", (long) enc.ciphertext.length);
+        manifest.put("encryptedHash", encryptedHash);
+        manifest.put("chunkSize", (long) chunkSize);
+        manifest.put("chunks", chunkEntries);
+
+        String contentHash = CryptoUtil.hashData(manifest);
+
+        Map<String, Object> txData = JsonCodec.obj();
+        txData.put("fileName", safeFile);
+        txData.put("originalSize", (long) plainBytes.length);
+        txData.put("encryptedSize", (long) enc.ciphertext.length);
+        txData.put("chunkCount", (long) chunkEntries.size());
+        if (title != null && !title.trim().isEmpty()) {
+            String cleanTitle = title.trim();
+            if (cleanTitle.length() > 80) cleanTitle = cleanTitle.substring(0, 80);
+            txData.put("title", cleanTitle);
+        }
+        if (isPublic) {
+            txData.put("isPublic", true);
+            txData.put("publicReadKey", keyHex);
+        }
+
+        int nonce = chain.getNextNonce(wallet.address);
+        Map<String, Object> tx = ChainCore.buildSignedNameTx(
+                wallet, txType, norm, contentHash, txData, nonce, System.currentTimeMillis());
+        double fee = JsonCodec.getDouble(tx, "fee", 0.0);
+        double bal = chain.getBalance(wallet.address);
+        if (bal + 1e-12 < fee) {
+            throw new IllegalStateException("Saldo insuficiente (tienes " + bal + " tokens, gas=" + fee + "). Mina 1 bloque o recibe tokens de tu PC.");
+        }
+
+        // Persist locally first
+        boolean persist = modeStatus.fullStorageAllowed;
+        chain.putManifest(contentHash, manifest, persist);
+        for (int i = 0; i < chunkBuffers.size(); i++) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> ce = (Map<String, Object>) chunkEntries.get(i);
+            chain.putChunk(JsonCodec.getString(ce, "hash", ""), chunkBuffers.get(i), persist);
+        }
+        chain.queueTx(tx);
+
+        // Broadcast manifest -> chunks -> signed tx to all handshaked full peers
+        int peerCount = getSortedFullPeers().size();
+        Map<String, Object> manMsg = JsonCodec.obj();
+        manMsg.put("contentHash", contentHash);
+        manMsg.put("manifest", manifest);
+        manMsg.put("ttl", 4L);
+        List<Object> manHops = new ArrayList<>();
+        manHops.add(wallet.nodeId);
+        manMsg.put("hops", manHops);
+        broadcast("NEW_MANIFEST", manMsg);
+
+        for (int i = 0; i < chunkBuffers.size(); i++) {
+            @SuppressWarnings("unchecked")
+            Map<String, Object> ce = (Map<String, Object>) chunkEntries.get(i);
+            Map<String, Object> chMsg = JsonCodec.obj();
+            chMsg.put("hash", JsonCodec.getString(ce, "hash", ""));
+            chMsg.put("data", Base64.getEncoder().encodeToString(chunkBuffers.get(i)));
+            chMsg.put("ttl", 4L);
+            List<Object> chHops = new ArrayList<>();
+            chHops.add(wallet.nodeId);
+            chMsg.put("hops", chHops);
+            broadcast("NEW_CHUNK", chMsg);
+        }
+
+        Map<String, Object> txMsg = JsonCodec.obj();
+        txMsg.put("tx", tx);
+        txMsg.put("ttl", 4L);
+        List<Object> txHops = new ArrayList<>();
+        txHops.add(wallet.nodeId);
+        txMsg.put("hops", txHops);
+        broadcast("NEW_TX", txMsg);
+
+        lastEvent = txType + " enviado: " + norm + " (en cola para proximo bloque)";
+        notifyPersist();
+        notifyListener();
+        return new PublishResult(norm, txType, JsonCodec.getString(tx, "id", ""),
+                contentHash, keyHex, fee, peerCount);
+    }
+
+    public List<Map<String, Object>> getBlocksPage(int offsetFromTop, int pageSize) {
+        return chain.getBlocksPage(offsetFromTop, pageSize, wallet.address);
+    }
+
+    public List<Map<String, Object>> getPublicDomainsSorted() {
+        List<Map<String, Object>> pubRaw = chain.listPublicDomains();
+        pubRaw.sort(Comparator.comparing(m -> JsonCodec.getString(m, "name", "")));
+        return pubRaw;
+    }
+
     public ResolvedContent fetchDomainContent(String rawName, String optionalKeyHex) {
         Map<String, Object> rec = resolveNameRecord(rawName);
         if (rec == null) return null;
@@ -1220,6 +1392,7 @@ public final class P2PNodeEngine {
             String title = JsonCodec.getString(rec, "title", null);
             if (title != null) item.put("title", title);
             item.put("isPublic", JsonCodec.getBoolean(rec, "isPublic", false));
+            item.put("isMine", wallet.address.equals(JsonCodec.getString(rec, "owner", "")));
             pubList.add(item);
         }
         pubList.sort(Comparator.comparing(o -> JsonCodec.getString((Map<String, Object>) o, "name", "")));
@@ -1251,7 +1424,7 @@ public final class P2PNodeEngine {
         s.put("vps", vps);
         s.put("bootstrapTargets", new ArrayList<Object>(bootstrapEndpoints));
         s.put("rejectedTargets", new ArrayList<Object>(rejectedTargets));
-        s.put("recentBlocks", new ArrayList<Object>(chain.getRecentBlocksSummary(10, wallet.address)));
+        s.put("recentBlocks", new ArrayList<Object>(chain.getRecentBlocksSummary(12, wallet.address)));
         s.put("lastEvent", lastEvent);
         s.put("lastDialAttemptMs", lastDialAttemptMs);
         s.put("mode", modeStatus.toMap());

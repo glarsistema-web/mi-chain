@@ -28,6 +28,10 @@ public final class ChainCore {
     public static final long DEFAULT_BLOCK_INTERVAL_MS = 20L * 60L * 1000L;
     public static final double DEFAULT_MINING_REWARD = 2.0;
     public static final double DEFAULT_GAS_PRICE = 0.00001;
+    public static final long DEFAULT_GAS_PER_BYTE = 10L;
+    public static final long BASE_GAS_REGISTER_NAME = 500L;
+    public static final long BASE_GAS_UPDATE_NAME = 300L;
+    public static final int DEFAULT_CHUNK_SIZE = 65536;
     public static final long MAX_BACKWARDS_DRIFT_MS = 60_000L;
     public static final String ZERO_HASH = "0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -362,55 +366,131 @@ public final class ChainCore {
         return Math.max(0L, due - nowMs);
     }
 
+    public synchronized int getNextNonce(String address) {
+        int maxNonce = -1;
+        for (Map<String, Object> block : fullChain) {
+            List<Object> txs = JsonCodec.getList(block, "transactions");
+            if (txs == null) continue;
+            for (Object o : txs) {
+                if (!(o instanceof Map)) continue;
+                @SuppressWarnings("unchecked")
+                Map<String, Object> tx = (Map<String, Object>) o;
+                if (address.equals(JsonCodec.getString(tx, "from", null))) {
+                    int n = JsonCodec.getInt(tx, "nonce", -1);
+                    if (n > maxNonce) maxNonce = n;
+                }
+            }
+        }
+        for (Map<String, Object> tx : mempool.values()) {
+            if (address.equals(JsonCodec.getString(tx, "from", null))) {
+                int n = JsonCodec.getInt(tx, "nonce", -1);
+                if (n > maxNonce) maxNonce = n;
+            }
+        }
+        return maxNonce + 1;
+    }
+
+    public static Map<String, Object> buildSignedNameTx(Wallet wallet, String txType, String name,
+                                                        String contentHash, Map<String, Object> data,
+                                                        long nonce, long timestamp) {
+        String normName = name.trim().toLowerCase();
+        String normHash = contentHash.trim().toLowerCase();
+        long baseGas = "UPDATE_NAME".equals(txType) ? BASE_GAS_UPDATE_NAME : BASE_GAS_REGISTER_NAME;
+
+        Map<String, Object> gasPayload = JsonCodec.obj();
+        gasPayload.put("type", txType);
+        gasPayload.put("from", wallet.address);
+        gasPayload.put("to", null);
+        gasPayload.put("amount", 0L);
+        gasPayload.put("name", normName);
+        gasPayload.put("contentHash", normHash);
+        gasPayload.put("data", data);
+        gasPayload.put("nonce", nonce);
+        gasPayload.put("timestamp", timestamp);
+        gasPayload.put("publicKey", wallet.publicKey);
+        gasPayload.put("gasPrice", DEFAULT_GAS_PRICE);
+
+        long byteSize = JsonCodec.stableStringify(gasPayload).getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+        long gas = baseGas + byteSize * DEFAULT_GAS_PER_BYTE;
+        double fee = roundCoins(gas * DEFAULT_GAS_PRICE);
+
+        Map<String, Object> tx = JsonCodec.obj();
+        tx.put("type", txType);
+        tx.put("from", wallet.address);
+        tx.put("to", null);
+        tx.put("amount", 0L);
+        tx.put("name", normName);
+        tx.put("contentHash", normHash);
+        tx.put("data", data);
+        tx.put("nonce", nonce);
+        tx.put("timestamp", timestamp);
+        tx.put("publicKey", wallet.publicKey);
+        tx.put("byteSize", byteSize);
+        tx.put("gas", gas);
+        tx.put("gasPrice", DEFAULT_GAS_PRICE);
+        tx.put("fee", fee);
+        tx.put("signature", wallet.sign(txSigningPayload(tx)));
+        tx.put("id", calculateTxId(tx));
+        return tx;
+    }
+
     public synchronized List<Map<String, Object>> getRecentBlocksSummary(int limit) {
         return getRecentBlocksSummary(limit, null);
     }
 
-    public synchronized List<Map<String, Object>> getRecentBlocksSummary(int limit, String localWalletAddress) {
-        int max = Math.max(1, limit);
+    public synchronized List<Map<String, Object>> getBlocksPage(int offsetFromTop, int pageSize, String localWalletAddress) {
+        int size = Math.max(1, Math.min(pageSize, 50));
+        int startIdx = (headers.size() - 1) - Math.max(0, offsetFromTop);
         List<Map<String, Object>> out = new ArrayList<>();
-        for (int i = headers.size() - 1; i >= 0 && out.size() < max; i--) {
-            Map<String, Object> h = headers.get(i);
-            long idx = JsonCodec.getLong(h, "index", i);
-            String minerAddr = null;
-            if (i < fullChain.size()) {
-                List<Object> txs = JsonCodec.getList(fullChain.get(i), "transactions");
-                if (txs != null) {
-                    for (Object o : txs) {
-                        if (!(o instanceof Map)) continue;
-                        @SuppressWarnings("unchecked")
-                        Map<String, Object> tx = (Map<String, Object>) o;
-                        if ("REWARD".equals(JsonCodec.getString(tx, "type", ""))) {
-                            minerAddr = JsonCodec.getString(tx, "to", null);
-                            break;
-                        }
+        for (int i = startIdx; i >= 0 && out.size() < size; i--) {
+            out.add(buildBlockSummaryRow(i, localWalletAddress));
+        }
+        return out;
+    }
+
+    private Map<String, Object> buildBlockSummaryRow(int i, String localWalletAddress) {
+        Map<String, Object> h = headers.get(i);
+        long idx = JsonCodec.getLong(h, "index", i);
+        String minerAddr = null;
+        if (i < fullChain.size()) {
+            List<Object> txs = JsonCodec.getList(fullChain.get(i), "transactions");
+            if (txs != null) {
+                for (Object o : txs) {
+                    if (!(o instanceof Map)) continue;
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> tx = (Map<String, Object>) o;
+                    if ("REWARD".equals(JsonCodec.getString(tx, "type", ""))) {
+                        minerAddr = JsonCodec.getString(tx, "to", null);
+                        break;
                     }
                 }
             }
-            String minerLabel;
-            if (idx == 0L) {
-                minerLabel = "Genesis";
-            } else if (minerAddr != null && localWalletAddress != null && minerAddr.equals(localWalletAddress)) {
-                minerLabel = "Tu movil";
-            } else if (minerAddr != null && minerAddr.length() >= 10) {
-                minerLabel = "Otro nodo (" + minerAddr.substring(0, 8) + "..)";
-            } else {
-                minerLabel = "Otro nodo (sincronizado)";
-            }
-
-            Map<String, Object> row = JsonCodec.obj();
-            row.put("index", idx);
-            row.put("hash", JsonCodec.getString(h, "hash", ""));
-            row.put("txCount", JsonCodec.getLong(h, "txCount", 0L));
-            row.put("difficulty", JsonCodec.getLong(h, "difficulty", 0L));
-            row.put("timestamp", JsonCodec.getLong(h, "timestamp", 0L));
-            row.put("nonce", JsonCodec.getLong(h, "nonce", 0L));
-            row.put("headerVersion", JsonCodec.getLong(h, "headerVersion", 1L));
-            row.put("miner", minerAddr != null ? minerAddr : "");
-            row.put("minerLabel", minerLabel);
-            out.add(row);
         }
-        return out;
+        String minerLabel;
+        if (idx == 0L) {
+            minerLabel = "Genesis";
+        } else if (minerAddr != null && localWalletAddress != null && minerAddr.equals(localWalletAddress)) {
+            minerLabel = "Tu movil";
+        } else if (minerAddr != null && minerAddr.length() >= 10) {
+            minerLabel = "Otro nodo (" + minerAddr.substring(0, 8) + "..)";
+        } else {
+            minerLabel = "Otro nodo";
+        }
+        Map<String, Object> row = JsonCodec.obj();
+        row.put("index", idx);
+        row.put("hash", JsonCodec.getString(h, "hash", ""));
+        row.put("txCount", JsonCodec.getLong(h, "txCount", 0L));
+        row.put("difficulty", JsonCodec.getLong(h, "difficulty", 0L));
+        row.put("timestamp", JsonCodec.getLong(h, "timestamp", 0L));
+        row.put("nonce", JsonCodec.getLong(h, "nonce", 0L));
+        row.put("headerVersion", JsonCodec.getLong(h, "headerVersion", 1L));
+        row.put("miner", minerAddr != null ? minerAddr : "");
+        row.put("minerLabel", minerLabel);
+        return row;
+    }
+
+    public synchronized List<Map<String, Object>> getRecentBlocksSummary(int limit, String localWalletAddress) {
+        return getBlocksPage(0, Math.max(1, limit), localWalletAddress);
     }
 
     public synchronized boolean validateNextHeader(Map<String, Object> hdr, Map<String, Object> prev) {
