@@ -92,7 +92,7 @@ public final class P2PNodeEngine {
     private final Map<String, String> pendingChunkExpectedHash = new ConcurrentHashMap<>();
 
     private final AtomicBoolean running = new AtomicBoolean(false);
-    private final AtomicBoolean miningStop = new AtomicBoolean(true);
+    private volatile AtomicBoolean currentMinerStop = new AtomicBoolean(true);
     private volatile String configuredMode = HybridModePolicy.MODE_AUTO;
     private volatile String profile = HybridModePolicy.PROFILE_MOBILE;
     private volatile boolean charging = false;
@@ -191,7 +191,7 @@ public final class P2PNodeEngine {
         this.modeStatus = next;
 
         if (!next.miningAllowed) {
-            miningStop.set(true);
+            currentMinerStop.set(true);
             miningState = "paused_light";
         } else if (running.get()) {
             ensureMinerRunning();
@@ -199,7 +199,9 @@ public final class P2PNodeEngine {
         updateMiningStateLabel();
         if (!prevEffective.equals(next.effectiveMode)) {
             lastEvent = "Modo -> " + next.effectiveMode + " (" + next.reason + ")";
-            syncAllPeers();
+            if (running.get()) {
+                new Thread(this::syncAllPeers, "mi-chain-mode-sync").start();
+            }
         }
         notifyListener();
         return next;
@@ -227,7 +229,7 @@ public final class P2PNodeEngine {
 
     public void stop() {
         if (!running.compareAndSet(true, false)) return;
-        miningStop.set(true);
+        currentMinerStop.set(true);
         miningState = "stopped";
         lastEvent = "Detenido";
         for (PeerConn p : peers.values()) {
@@ -240,12 +242,15 @@ public final class P2PNodeEngine {
         notifyListener();
     }
 
-    private void ensureMinerRunning() {
+    private synchronized void ensureMinerRunning() {
         if (!running.get() || !modeStatus.miningAllowed) return;
         Thread existing = minerThread;
-        if (existing != null && existing.isAlive()) return;
-        miningStop.set(false);
-        minerThread = new Thread(this::minerLoop, "mi-chain-miner");
+        if (existing != null && existing.isAlive() && !currentMinerStop.get()) return;
+        // Signal any previous sleeping miner to exit, then start a fresh one with its own stop flag.
+        currentMinerStop.set(true);
+        final AtomicBoolean myStop = new AtomicBoolean(false);
+        currentMinerStop = myStop;
+        minerThread = new Thread(() -> minerLoop(myStop), "mi-chain-miner");
         minerThread.setDaemon(true);
         minerThread.setPriority(Thread.MIN_PRIORITY);
         minerThread.start();
@@ -271,9 +276,9 @@ public final class P2PNodeEngine {
         miningState = "ready";
     }
 
-    private void minerLoop() {
+    private void minerLoop(AtomicBoolean myStop) {
         long startWaitSyncMs = System.currentTimeMillis();
-        while (running.get() && modeStatus.miningAllowed && !miningStop.get()) {
+        while (running.get() && modeStatus.miningAllowed && !myStop.get()) {
             try {
                 // Give a freshly connected peer up to 2s to deliver CHAIN before mining locally.
                 if (hasPeerAhead() && (System.currentTimeMillis() - startWaitSyncMs < 2_500L)) {
@@ -291,7 +296,7 @@ public final class P2PNodeEngine {
                 }
                 miningState = "hashing";
                 notifyListener();
-                Map<String, Object> mined = chain.mineNextBlock(wallet.address, miningStop);
+                Map<String, Object> mined = chain.mineNextBlock(wallet.address, myStop);
                 if (mined != null) {
                     blocksMinedCount++;
                     long idx = JsonCodec.getLong(mined, "index", 0L);
@@ -636,6 +641,9 @@ public final class P2PNodeEngine {
                 case "NEW_BLOCK":
                     handleNewBlock(peer, payload);
                     break;
+                case "NEW_TX":
+                    handleNewTx(payload);
+                    break;
                 case "PUBLIC_NAMES":
                     handlePublicNames(payload);
                     break;
@@ -665,6 +673,10 @@ public final class P2PNodeEngine {
         peer.remoteHeight = JsonCodec.getLong(payload, "chainHeight", 0L);
         peer.handshaked = true;
         lastEvent = "Conectado a " + peer.nodeId + " (altura remota #" + peer.remoteHeight + ")";
+        if (modeStatus.fullStorageAllowed && chain.getChainHeight() > peer.remoteHeight && peer.remoteHeight >= 0) {
+            Map<String, Object> tip = chain.getFullBlock(chain.getChainHeight());
+            if (tip != null) send(peer, "NEW_BLOCK", buildNewBlockPayload(tip));
+        }
         notifyListener();
     }
 
@@ -745,6 +757,17 @@ public final class P2PNodeEngine {
             notifyListener();
         }
         requestPublicNames(peer);
+    }
+
+    private void handleNewTx(Map<String, Object> payload) {
+        Map<String, Object> tx = JsonCodec.getMap(payload, "tx");
+        if (tx == null) tx = payload;
+        if (!ChainCore.verifyIncomingTxBasic(tx)) return;
+        chain.queueTx(tx);
+        String type = JsonCodec.getString(tx, "type", "");
+        String name = JsonCodec.getString(tx, "name", "");
+        lastEvent = "Tx en cola: " + type + (name.isEmpty() ? "" : " " + name);
+        notifyListener();
     }
 
     private void handleNewBlock(PeerConn peer, Map<String, Object> payload) {
@@ -1057,6 +1080,71 @@ public final class P2PNodeEngine {
      * or UPDATE_NAME with this wallet's ECDSA secp256k1 key, caches locally, and
      * broadcasts NEW_MANIFEST + NEW_CHUNK + NEW_TX to connected full peers.
      */
+    public static final class TransferResult {
+        public final String txId;
+        public final String to;
+        public final double amount;
+        public final double fee;
+        public final int peersNotified;
+
+        TransferResult(String txId, String to, double amount, double fee, int peersNotified) {
+            this.txId = txId;
+            this.to = to;
+            this.amount = amount;
+            this.fee = fee;
+            this.peersNotified = peersNotified;
+        }
+    }
+
+    /**
+     * Signs an ECDSA secp256k1 TRANSFER transaction, verifies available balance,
+     * queues it in the local mempool, and broadcasts NEW_TX to connected peers.
+     */
+    public TransferResult sendTransfer(String toAddress, double amount, String note) {
+        if (!ChainCore.isValidAddress(toAddress)) {
+            throw new IllegalArgumentException("Direccion invalida (debe ser 40 caracteres hexadecimales)");
+        }
+        String normTo = toAddress.trim().toLowerCase();
+        if (normTo.equals(wallet.address)) {
+            throw new IllegalArgumentException("No puedes enviarte tokens a tu misma wallet");
+        }
+        double cleanAmount = ChainCore.roundCoins(amount);
+        if (Double.isNaN(cleanAmount) || Double.isInfinite(cleanAmount) || cleanAmount <= 0.0) {
+            throw new IllegalArgumentException("Escribe un monto valido mayor a 0");
+        }
+        int nonce = chain.getNextNonce(wallet.address);
+        Map<String, Object> tx = ChainCore.buildSignedTransferTx(
+                wallet, normTo, cleanAmount, note, nonce, System.currentTimeMillis());
+        double fee = JsonCodec.getDouble(tx, "fee", 0.0);
+        double totalNeed = ChainCore.roundCoins(cleanAmount + fee);
+        double bal = chain.getBalance(wallet.address);
+        if (bal + 1e-12 < totalNeed) {
+            throw new IllegalStateException("Saldo insuficiente (tienes " + bal + ", necesitas " + totalNeed + " con gas=" + fee + ")");
+        }
+        chain.queueTx(tx);
+        Map<String, Object> txMsg = JsonCodec.obj();
+        txMsg.put("tx", tx);
+        txMsg.put("ttl", 4L);
+        List<Object> hops = new ArrayList<>();
+        hops.add(wallet.nodeId);
+        txMsg.put("hops", hops);
+        broadcast("NEW_TX", txMsg);
+
+        int peerCount = getHandshakedPeerCount();
+        lastEvent = "TRANSFER enviado: -" + cleanAmount + " tokens (en cola para proximo bloque)";
+        notifyPersist();
+        notifyListener();
+        return new TransferResult(JsonCodec.getString(tx, "id", ""), normTo, cleanAmount, fee, peerCount);
+    }
+
+    public Map<String, Object> getWalletLedger() {
+        return chain.getWalletLedger(wallet.address);
+    }
+
+    public List<Map<String, Object>> getPendingTransactions() {
+        return chain.getPendingTransactionsSummary(wallet.address);
+    }
+
     public PublishResult publishDomain(String rawName, String title, String htmlOrText, boolean isPublic) {
         if (rawName == null) throw new IllegalArgumentException("Escribe un nombre .chain");
         String norm = rawName.trim().toLowerCase();
@@ -1066,6 +1154,10 @@ public final class P2PNodeEngine {
         }
         if (htmlOrText == null || htmlOrText.trim().isEmpty()) {
             throw new IllegalArgumentException("El contenido no puede estar vacio");
+        }
+        byte[] sizeProbe = htmlOrText.getBytes(StandardCharsets.UTF_8);
+        if (sizeProbe.length > 512 * 1024) {
+            throw new IllegalArgumentException("Archivo muy grande (max 512 KB en movil)");
         }
 
         // Check existing ownership on confirmed state
@@ -1418,6 +1510,9 @@ public final class P2PNodeEngine {
         s.put("cacheBytes", (long) chain.getChunkCacheBytes());
         s.put("publicDomainCount", (long) pubList.size());
         s.put("publicDomains", pubList);
+        List<Map<String, Object>> pendingTxs = chain.getPendingTransactionsSummary(wallet.address);
+        s.put("pendingCount", (long) pendingTxs.size());
+        s.put("pendingTransactions", new ArrayList<Object>(pendingTxs));
         Map<String, Object> vps = getRotatingVpsStatus();
         s.put("bootstrapCount", (long) bootstrapEndpoints.size());
         s.put("lanDiscoveredCount", (long) lanDiscoveredCount);

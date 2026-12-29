@@ -14,6 +14,8 @@ import java.security.MessageDigest;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.Base64;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import javax.net.ssl.SSLContext;
@@ -46,6 +48,11 @@ public final class WsClient {
     private final String pinnedCertSha256;
     private final Object writeLock = new Object();
     private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final ExecutorService writeExec = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "mi-chain-ws-writer");
+        t.setDaemon(true);
+        return t;
+    });
     private volatile Socket socket;
     private volatile OutputStream out;
     private volatile Thread readerThread;
@@ -154,9 +161,10 @@ public final class WsClient {
 
     public void close(String reason) {
         if (!closed.compareAndSet(false, true)) return;
+        writeExec.shutdownNow();
         try {
             OutputStream o = out;
-            if (o != null) {
+            if (o != null && androidSafeCanWriteHere()) {
                 sendFrameRaw(o, 0x08, new byte[]{0x03, (byte) 0xE8});
             }
         } catch (Exception ignored) {
@@ -171,15 +179,28 @@ public final class WsClient {
         }
     }
 
+    private static boolean androidSafeCanWriteHere() {
+        Thread cur = Thread.currentThread();
+        return !"main".equalsIgnoreCase(cur.getName());
+    }
+
     private boolean sendFrame(int opcode, byte[] payload) {
-        if (closed.get()) return false;
+        if (closed.get() || writeExec.isShutdown()) return false;
         OutputStream o = out;
         if (o == null) return false;
         try {
-            sendFrameRaw(o, opcode, payload);
+            writeExec.execute(() -> {
+                if (closed.get()) return;
+                OutputStream stream = out;
+                if (stream == null) return;
+                try {
+                    sendFrameRaw(stream, opcode, payload);
+                } catch (IOException e) {
+                    close(e.getMessage());
+                }
+            });
             return true;
-        } catch (IOException e) {
-            close(e.getMessage());
+        } catch (Exception e) {
             return false;
         }
     }

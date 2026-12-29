@@ -215,6 +215,45 @@ public final class LocalGatewayServer {
                 serveChainDomain(out, name, key, "HEAD".equals(method));
                 return;
             }
+            if ("/blocks.json".equals(path) && ("GET".equals(method) || "HEAD".equals(method))) {
+                byte[] jsonBytes = JsonCodec.stringify(engine.chain.getExportBlocksDoc()).getBytes(StandardCharsets.UTF_8);
+                sendDownload(out, "application/json; charset=utf-8", "mi-chain-blocks.json", jsonBytes, "HEAD".equals(method));
+                return;
+            }
+            if ("/blocks".equals(path) && ("GET".equals(method) || "HEAD".equals(method))) {
+                int page = 0;
+                String pRaw = parseQueryParam(query, "page");
+                if (pRaw != null) {
+                    try {
+                        page = Math.max(0, Integer.parseInt(pRaw));
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+                String html = buildBlocksExplorerHtml(page);
+                sendBytes(out, 200, "OK", "text/html; charset=utf-8",
+                        html.getBytes(StandardCharsets.UTF_8), CSP_PORTAL, "HEAD".equals(method));
+                return;
+            }
+            if (path.startsWith("/api/block/") && "GET".equals(method)) {
+                String idxRaw = path.substring("/api/block/".length()).trim();
+                try {
+                    int idx = Integer.parseInt(idxRaw);
+                    Map<String, Object> blk = engine.chain.getFullBlock(idx);
+                    if (blk == null) blk = engine.chain.getHeader(idx);
+                    if (blk == null) {
+                        Map<String, Object> nf = JsonCodec.obj();
+                        nf.put("error", "NOT_FOUND");
+                        sendJson(out, 404, "Not Found", nf);
+                    } else {
+                        sendJson(out, 200, "OK", blk);
+                    }
+                } catch (NumberFormatException nfe) {
+                    Map<String, Object> bad = JsonCodec.obj();
+                    bad.put("error", "INVALID_INDEX");
+                    sendJson(out, 400, "Bad Request", bad);
+                }
+                return;
+            }
             if ("/".equals(path) && ("GET".equals(method) || "HEAD".equals(method))) {
                 String html = buildPortalHtml();
                 sendBytes(out, 200, "OK", "text/html; charset=utf-8",
@@ -312,7 +351,7 @@ public final class LocalGatewayServer {
         String modeText = "full".equals(mode.effectiveMode) ? "COMPLETO" : "LIGERO";
         return "<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.8</title>"
+                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.9</title>"
                 + "<style>:root{color-scheme:dark}*{box-sizing:border-box}"
                 + "body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;font-size:15px;line-height:1.4}"
                 + ".w{max-width:680px;margin:0 auto;padding:16px 14px 30px}"
@@ -332,7 +371,7 @@ public final class LocalGatewayServer {
                 + ".btn{display:inline-block;padding:6px 12px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;font-size:.84rem;font-weight:600}"
                 + ".muted{color:#64748b;font-size:.86rem}</style></head><body><div class=\"w\">"
                 + "<h1>Mi-Chain &middot; Nodo Android</h1>"
-                + "<p class=\"lead\">v1.0.8 &middot; Nodo P2P cifrado &middot; DNS .chain + publicacion movil</p>"
+                + "<p class=\"lead\">v1.0.9 &middot; Nodo P2P cifrado &middot; <a href=\"/blocks\" style=\"color:#60a5fa\">Explorar bloques</a> &middot; <a href=\"/blocks.json\" style=\"color:#60a5fa\">Descargar JSON</a></p>"
                 + "<div class=\"g\">"
                 + "<div class=\"c\"><div class=\"k\">Modo</div><div class=\"v\">" + esc(modeText) + "</div><div class=\"sub\">" + esc(mode.reason) + "</div></div>"
                 + "<div class=\"c\"><div class=\"k\">Peers</div><div class=\"v\">" + esc(String.valueOf(st.get("peerCount"))) + "</div><div class=\"sub\">Red P2P</div></div>"
@@ -353,9 +392,144 @@ public final class LocalGatewayServer {
                 + domainRows + "</tbody></table></div>"
                 + "<div class=\"sec\"><h2>Secuencia de bloques (quien mino cada uno)</h2>"
                 + "<table><thead><tr><th>#</th><th>Minador</th><th>Hash</th><th>Hora</th></tr></thead><tbody>"
-                + blkRows + "</tbody></table></div>"
+                + blkRows + "</tbody></table>"
+                + "<div class=\"tip\"><a class=\"btn\" href=\"/blocks\">Ver todos y hashes</a> &nbsp; <a class=\"btn\" style=\"background:#334155\" href=\"/blocks.json\">Descargar JSON</a></div></div>"
                 + "<p class=\"muted\">Node ID: <span class=\"mono\">" + esc(engine.wallet.nodeId) + "</span> &middot; Solo lectura, CSP estricta sin JS.</p>"
                 + "</div></body></html>";
+    }
+
+    private String buildBlocksExplorerHtml(int page) {
+        final int perPage = 15;
+        int totalBlocks = engine.chain.getHeaderHeight() + 1;
+        int totalPages = Math.max(1, (totalBlocks + perPage - 1) / perPage);
+        int safePage = Math.min(Math.max(0, page), totalPages - 1);
+        int offset = safePage * perPage;
+
+        List<Map<String, Object>> pending = engine.getPendingTransactions();
+        StringBuilder pendHtml = new StringBuilder();
+        if (pending.isEmpty()) {
+            pendHtml.append("<div class=\"muted\">Sin transacciones pendientes en cola.</div>");
+        } else {
+            pendHtml.append("<table><thead><tr><th>Tipo</th><th>Detalle</th><th>Gas</th></tr></thead><tbody>");
+            for (Map<String, Object> tx : pending) {
+                String t = JsonCodec.getString(tx, "type", "");
+                String n = JsonCodec.getString(tx, "name", "");
+                String det = n.isEmpty() ? (JsonCodec.getDouble(tx, "amount", 0.0) + " tokens") : n;
+                pendHtml.append("<tr><td class=\"mono\">").append(esc(t))
+                        .append("</td><td>").append(esc(det))
+                        .append("</td><td class=\"mono\">").append(JsonCodec.getDouble(tx, "fee", 0.0))
+                        .append("</td></tr>");
+            }
+            pendHtml.append("</tbody></table>");
+        }
+
+        SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US);
+        List<Map<String, Object>> rows = engine.getBlocksPage(offset, perPage);
+        StringBuilder cards = new StringBuilder();
+        for (Map<String, Object> r : rows) {
+            int idx = (int) JsonCodec.getLong(r, "index", 0L);
+            long ts = JsonCodec.getLong(r, "timestamp", 0L);
+            String who = JsonCodec.getString(r, "minerLabel", "Otro nodo");
+            String hash = JsonCodec.getString(r, "hash", "");
+            String prev = JsonCodec.getString(r, "previousHash", "");
+            String mrk = JsonCodec.getString(r, "merkleRoot", "");
+            long nonce = JsonCodec.getLong(r, "nonce", 0L);
+            long diff = JsonCodec.getLong(r, "difficulty", 0L);
+            cards.append("<div class=\"sec\">")
+                    .append("<h2>Bloque #").append(idx).append(" &middot; ").append(esc(who))
+                    .append(" <span class=\"sub\" style=\"font-weight:400\">").append(idx == 0 ? "Genesis" : fmt.format(new Date(ts)))
+                    .append("</span></h2>")
+                    .append("<div class=\"sub mono\"><strong>hash:</strong> ").append(esc(hash)).append("</div>")
+                    .append("<div class=\"sub mono\"><strong>prev:</strong> ").append(esc(prev)).append("</div>")
+                    .append("<div class=\"sub mono\"><strong>merkle:</strong> ").append(esc(mrk)).append("</div>")
+                    .append("<div class=\"sub mono\">nonce=").append(nonce).append(" &middot; dif=").append(diff)
+                    .append(" &middot; <a style=\"color:#60a5fa\" href=\"/api/block/").append(idx).append("\">JSON</a></div>");
+
+            Map<String, Object> full = engine.chain.getFullBlock(idx);
+            List<Object> txs = full != null ? JsonCodec.getList(full, "transactions") : null;
+            if (txs != null && !txs.isEmpty()) {
+                cards.append("<table style=\"margin-top:8px\"><thead><tr><th>Tx</th><th>Detalle</th><th>Valor/Gas</th></tr></thead><tbody>");
+                for (Object o : txs) {
+                    if (!(o instanceof Map)) continue;
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> tx = (Map<String, Object>) o;
+                    String type = JsonCodec.getString(tx, "type", "");
+                    String name = JsonCodec.getString(tx, "name", "");
+                    double amt = JsonCodec.getDouble(tx, "amount", 0.0);
+                    double fee = JsonCodec.getDouble(tx, "fee", 0.0);
+                    Map<String, Object> data = JsonCodec.getMap(tx, "data");
+                    boolean isPub = data != null && JsonCodec.getBoolean(data, "isPublic", false);
+                    String detHtml;
+                    if (!name.isEmpty()) {
+                        detHtml = isPub
+                                ? "<a style=\"color:#60a5fa\" href=\"/ver/" + esc(name) + "\">" + esc(name) + " (abrir)</a>"
+                                : esc(name) + " (privado)";
+                    } else if ("REWARD".equals(type)) {
+                        String to = JsonCodec.getString(tx, "to", "");
+                        detHtml = "Recompensa a " + esc(to.length() > 10 ? to.substring(0, 8) + "..." : to);
+                    } else {
+                        String to = JsonCodec.getString(tx, "to", "");
+                        detHtml = "Transfer a " + esc(to.length() > 10 ? to.substring(0, 8) + "..." : to);
+                    }
+                    String valStr = "REWARD".equals(type)
+                            ? ("+" + amt)
+                            : ("TRANSFER".equals(type) ? ("-" + amt + " (gas " + fee + ")") : ("gas " + fee));
+                    cards.append("<tr><td class=\"mono\">").append(esc(type))
+                            .append("</td><td>").append(detHtml)
+                            .append("</td><td class=\"mono\">").append(esc(valStr))
+                            .append("</td></tr>");
+                }
+                cards.append("</tbody></table>");
+            } else if (idx > 0) {
+                cards.append("<div class=\"sub\" style=\"margin-top:6px\">Cabecera ligera sincronizada (tx completas en nodos completos).</div>");
+            }
+            cards.append("</div>");
+        }
+
+        String prevLink = safePage > 0 ? "<a class=\"btn\" href=\"/blocks?page=" + (safePage - 1) + "\">&larr; Recientes</a>" : "<span class=\"muted\">&larr; Recientes</span>";
+        String nextLink = safePage + 1 < totalPages ? "<a class=\"btn\" href=\"/blocks?page=" + (safePage + 1) + "\">Anteriores &rarr;</a>" : "<span class=\"muted\">Anteriores &rarr;</span>";
+
+        return "<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\">"
+                + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+                + "<title>Explorador de bloques &middot; Mi-Chain</title>"
+                + "<style>:root{color-scheme:dark}*{box-sizing:border-box}"
+                + "body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#090c10;color:#e2e8f0;font-size:14px;line-height:1.4}"
+                + ".w{max-width:760px;margin:0 auto;padding:16px 14px 32px}"
+                + "h1{margin:0 0 6px;font-size:1.3rem}h2{margin:0 0 6px;font-size:.98rem;color:#f8fafc}"
+                + ".sec{background:#121720;border:1px solid #222b3a;border-radius:10px;padding:12px;margin-bottom:10px;overflow-x:auto}"
+                + ".bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0 14px}"
+                + ".sub{font-size:.78rem;color:#94a3b8;word-break:break-all}.mono{font-family:ui-monospace,Consolas,monospace}"
+                + ".btn{display:inline-block;padding:7px 12px;background:#2563eb;color:#fff;text-decoration:none;border-radius:7px;font-size:.82rem;font-weight:600}"
+                + ".btn2{background:#1f2937;border:1px solid #334155}"
+                + ".muted{color:#64748b;font-size:.82rem}"
+                + "table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:6px;border-bottom:1px solid #222b3a;font-size:.8rem}"
+                + "th{color:#94a3b8;text-transform:uppercase;font-size:.7rem}tr:last-child td{border-bottom:none}"
+                + "</style></head><body><div class=\"w\">"
+                + "<h1>Explorador de bloques &middot; Mi-Chain</h1>"
+                + "<div class=\"sub\">Altura #" + (totalBlocks - 1) + " &middot; Pagina " + (safePage + 1) + " / " + totalPages
+                + " &middot; Solo lectura, sin JavaScript (las paginas publicas .chain se abren directo y las privadas requieren ?key=).</div>"
+                + "<div class=\"bar\"><a class=\"btn btn2\" href=\"/\">&larr; Portal</a>"
+                + "<a class=\"btn\" href=\"/blocks.json\">Descargar bloques (JSON)</a></div>"
+                + "<div class=\"sec\"><h2>En cola para el siguiente bloque (" + pending.size() + ")</h2>" + pendHtml + "</div>"
+                + cards
+                + "<div class=\"bar\" style=\"justify-content:space-between\">" + prevLink + "<span class=\"muted\">Pagina " + (safePage + 1) + " / " + totalPages + "</span>" + nextLink + "</div>"
+                + "</div></body></html>";
+    }
+
+    private static void sendDownload(OutputStream out, String ct, String fileName, byte[] body, boolean headOnly) throws IOException {
+        String hdr = "HTTP/1.1 200 OK\r\n"
+                + "Content-Type: " + ct + "\r\n"
+                + "Content-Disposition: attachment; filename=\"" + fileName + "\"\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + "Content-Security-Policy: " + CSP_PORTAL + "\r\n"
+                + "X-Content-Type-Options: nosniff\r\n"
+                + "Cache-Control: no-store\r\n"
+                + "Connection: close\r\n\r\n";
+        out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+        if (!headOnly && body.length > 0) {
+            out.write(body);
+        }
+        out.flush();
     }
 
     private static void sendJson(OutputStream out, int code, String msg, Map<String, Object> obj) throws IOException {

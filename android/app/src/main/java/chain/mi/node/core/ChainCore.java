@@ -29,12 +29,14 @@ public final class ChainCore {
     public static final double DEFAULT_MINING_REWARD = 2.0;
     public static final double DEFAULT_GAS_PRICE = 0.00001;
     public static final long DEFAULT_GAS_PER_BYTE = 10L;
+    public static final long BASE_GAS_TRANSFER = 210L;
     public static final long BASE_GAS_REGISTER_NAME = 500L;
     public static final long BASE_GAS_UPDATE_NAME = 300L;
     public static final int DEFAULT_CHUNK_SIZE = 65536;
     public static final long MAX_BACKWARDS_DRIFT_MS = 60_000L;
     public static final String ZERO_HASH = "0000000000000000000000000000000000000000000000000000000000000000";
 
+    private static final Pattern ADDRESS_RE = Pattern.compile("^[a-f0-9]{40}$");
     private static final Pattern VIRTUAL_NAME_RE = Pattern.compile("^[a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?$");
     private static final Pattern IPV4_RE = Pattern.compile("^(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})\\.(\\d{1,3})$");
     private static final int MAX_CACHE_BYTES = 16 * 1024 * 1024;
@@ -114,6 +116,10 @@ public final class ChainCore {
         block.put("merkleRoot", merkleRoot);
         block.put("hash", calculateBlockHashV1(block));
         return block;
+    }
+
+    public static boolean isValidAddress(String addr) {
+        return addr != null && ADDRESS_RE.matcher(addr.trim().toLowerCase()).matches();
     }
 
     public static boolean isValidVirtualName(String name) {
@@ -434,6 +440,260 @@ public final class ChainCore {
         return tx;
     }
 
+    public static Map<String, Object> buildSignedTransferTx(Wallet wallet, String toAddress,
+                                                            double amount, String note,
+                                                            long nonce, long timestamp) {
+        String normTo = toAddress.trim().toLowerCase();
+        double cleanAmount = roundCoins(amount);
+        Object data = null;
+        if (note != null && !note.trim().isEmpty()) {
+            String cleanNote = note.trim();
+            if (cleanNote.length() > 120) cleanNote = cleanNote.substring(0, 120);
+            Map<String, Object> m = JsonCodec.obj();
+            m.put("note", cleanNote);
+            data = m;
+        }
+
+        Map<String, Object> gasPayload = JsonCodec.obj();
+        gasPayload.put("type", "TRANSFER");
+        gasPayload.put("from", wallet.address);
+        gasPayload.put("to", normTo);
+        gasPayload.put("amount", cleanAmount);
+        gasPayload.put("name", null);
+        gasPayload.put("contentHash", null);
+        gasPayload.put("data", data);
+        gasPayload.put("nonce", nonce);
+        gasPayload.put("timestamp", timestamp);
+        gasPayload.put("publicKey", wallet.publicKey);
+        gasPayload.put("gasPrice", DEFAULT_GAS_PRICE);
+
+        long byteSize = JsonCodec.stableStringify(gasPayload).getBytes(StandardCharsets.UTF_8).length;
+        long gas = BASE_GAS_TRANSFER + byteSize * DEFAULT_GAS_PER_BYTE;
+        double fee = roundCoins(gas * DEFAULT_GAS_PRICE);
+
+        Map<String, Object> tx = JsonCodec.obj();
+        tx.put("type", "TRANSFER");
+        tx.put("from", wallet.address);
+        tx.put("to", normTo);
+        tx.put("amount", cleanAmount);
+        tx.put("name", null);
+        tx.put("contentHash", null);
+        tx.put("data", data);
+        tx.put("nonce", nonce);
+        tx.put("timestamp", timestamp);
+        tx.put("publicKey", wallet.publicKey);
+        tx.put("byteSize", byteSize);
+        tx.put("gas", gas);
+        tx.put("gasPrice", DEFAULT_GAS_PRICE);
+        tx.put("fee", fee);
+        tx.put("signature", wallet.sign(txSigningPayload(tx)));
+        tx.put("id", calculateTxId(tx));
+        return tx;
+    }
+
+    public static boolean verifyIncomingTxBasic(Map<String, Object> tx) {
+        if (tx == null) return false;
+        String type = JsonCodec.getString(tx, "type", "");
+        if (!"TRANSFER".equals(type) && !"REGISTER_NAME".equals(type) && !"UPDATE_NAME".equals(type)) {
+            return false;
+        }
+        String from = JsonCodec.getString(tx, "from", null);
+        String pub = JsonCodec.getString(tx, "publicKey", null);
+        String sig = JsonCodec.getString(tx, "signature", null);
+        String id = JsonCodec.getString(tx, "id", null);
+        if (!isValidAddress(from) || !CryptoUtil.isValidPublicKey(pub) || sig == null || id == null) {
+            return false;
+        }
+        if (!from.equals(CryptoUtil.deriveAddress(pub))) return false;
+        if (!id.equals(calculateTxId(tx))) return false;
+        if (!CryptoUtil.verifySignature(pub, txSigningPayload(tx), sig)) return false;
+        if ("TRANSFER".equals(type)) {
+            String to = JsonCodec.getString(tx, "to", null);
+            double amt = JsonCodec.getDouble(tx, "amount", 0.0);
+            return isValidAddress(to) && amt > 0.0;
+        }
+        String name = JsonCodec.getString(tx, "name", null);
+        String ch = JsonCodec.getString(tx, "contentHash", null);
+        return isValidVirtualName(name) && CryptoUtil.isHash64(ch);
+    }
+
+    public synchronized int getPendingCount() {
+        return mempool.size();
+    }
+
+    public synchronized List<Map<String, Object>> getPendingTransactionsSummary(String localWalletAddress) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> tx : mempool.values()) {
+            String from = JsonCodec.getString(tx, "from", "");
+            String to = JsonCodec.getString(tx, "to", "");
+            Map<String, Object> row = JsonCodec.obj();
+            row.put("id", JsonCodec.getString(tx, "id", ""));
+            row.put("type", JsonCodec.getString(tx, "type", ""));
+            row.put("from", from);
+            row.put("to", to != null ? to : "");
+            row.put("name", JsonCodec.getString(tx, "name", ""));
+            row.put("amount", JsonCodec.getDouble(tx, "amount", 0.0));
+            row.put("fee", JsonCodec.getDouble(tx, "fee", 0.0));
+            row.put("timestamp", JsonCodec.getLong(tx, "timestamp", 0L));
+            row.put("isMine", localWalletAddress != null
+                    && (localWalletAddress.equals(from) || localWalletAddress.equals(to)));
+            row.put("status", "pending");
+            out.add(row);
+        }
+        out.sort((a, b) -> Long.compare(JsonCodec.getLong(b, "timestamp", 0L), JsonCodec.getLong(a, "timestamp", 0L)));
+        return out;
+    }
+
+    public synchronized Map<String, Object> getWalletLedger(String walletAddress) {
+        List<Map<String, Object>> entries = new ArrayList<>();
+        double incoming = 0.0;
+        double outgoing = 0.0;
+        double gasTotal = 0.0;
+        long pendingCount = 0L;
+
+        // Pending mempool entries involving this wallet first
+        for (Map<String, Object> tx : mempool.values()) {
+            String type = JsonCodec.getString(tx, "type", "");
+            String from = JsonCodec.getString(tx, "from", "");
+            String to = JsonCodec.getString(tx, "to", "");
+            double amount = JsonCodec.getDouble(tx, "amount", 0.0);
+            double fee = JsonCodec.getDouble(tx, "fee", 0.0);
+            long ts = JsonCodec.getLong(tx, "timestamp", 0L);
+            String name = JsonCodec.getString(tx, "name", "");
+            boolean mineOut = walletAddress.equals(from);
+            boolean mineIn = walletAddress.equals(to);
+            if (!mineOut && !mineIn) continue;
+            pendingCount++;
+
+            Map<String, Object> row = JsonCodec.obj();
+            row.put("id", JsonCodec.getString(tx, "id", ""));
+            row.put("timestamp", ts);
+            row.put("blockIndex", -1L);
+            row.put("status", "En cola");
+            row.put("fee", mineOut ? fee : 0.0);
+            if ("TRANSFER".equals(type)) {
+                if (mineOut) {
+                    row.put("kind", "Enviado");
+                    row.put("detail", "A " + shortHex(to));
+                    row.put("delta", roundCoins(-(amount + fee)));
+                } else {
+                    row.put("kind", "Recibido");
+                    row.put("detail", "De " + shortHex(from));
+                    row.put("delta", roundCoins(amount));
+                }
+            } else {
+                row.put("kind", "UPDATE_NAME".equals(type) ? "Actualizo" : "Registro");
+                row.put("detail", name);
+                row.put("delta", roundCoins(-fee));
+            }
+            entries.add(row);
+        }
+
+        // Confirmed transactions from newest block down
+        for (int i = fullChain.size() - 1; i >= 0; i--) {
+            Map<String, Object> blk = fullChain.get(i);
+            long blkIdx = JsonCodec.getLong(blk, "index", i);
+            List<Object> txs = JsonCodec.getList(blk, "transactions");
+            if (txs == null) continue;
+            for (int j = txs.size() - 1; j >= 0; j--) {
+                if (!(txs.get(j) instanceof Map)) continue;
+                @SuppressWarnings("unchecked")
+                Map<String, Object> tx = (Map<String, Object>) txs.get(j);
+                String type = JsonCodec.getString(tx, "type", "");
+                String from = JsonCodec.getString(tx, "from", "");
+                String to = JsonCodec.getString(tx, "to", "");
+                double amount = JsonCodec.getDouble(tx, "amount", 0.0);
+                double fee = JsonCodec.getDouble(tx, "fee", 0.0);
+                long ts = JsonCodec.getLong(tx, "timestamp", 0L);
+                String name = JsonCodec.getString(tx, "name", "");
+                Map<String, Object> data = JsonCodec.getMap(tx, "data");
+                String note = data != null ? JsonCodec.getString(data, "note", "") : "";
+
+                if ("REWARD".equals(type) && walletAddress.equals(to)) {
+                    incoming = roundCoins(incoming + amount);
+                    Map<String, Object> row = JsonCodec.obj();
+                    row.put("id", JsonCodec.getString(tx, "id", ""));
+                    row.put("kind", "Minado");
+                    row.put("detail", "Bloque #" + blkIdx);
+                    row.put("blockIndex", blkIdx);
+                    row.put("timestamp", ts);
+                    row.put("status", "OK #" + blkIdx);
+                    row.put("fee", 0.0);
+                    row.put("delta", roundCoins(amount));
+                    entries.add(row);
+                } else if ("TRANSFER".equals(type)) {
+                    if (walletAddress.equals(from)) {
+                        outgoing = roundCoins(outgoing + amount);
+                        gasTotal = roundCoins(gasTotal + fee);
+                        Map<String, Object> row = JsonCodec.obj();
+                        row.put("id", JsonCodec.getString(tx, "id", ""));
+                        row.put("kind", "Enviado");
+                        row.put("detail", "A " + shortHex(to) + (note.isEmpty() ? "" : " · " + note));
+                        row.put("blockIndex", blkIdx);
+                        row.put("timestamp", ts);
+                        row.put("status", "OK #" + blkIdx);
+                        row.put("fee", fee);
+                        row.put("delta", roundCoins(-(amount + fee)));
+                        entries.add(row);
+                    } else if (walletAddress.equals(to)) {
+                        incoming = roundCoins(incoming + amount);
+                        Map<String, Object> row = JsonCodec.obj();
+                        row.put("id", JsonCodec.getString(tx, "id", ""));
+                        row.put("kind", "Recibido");
+                        row.put("detail", "De " + shortHex(from) + (note.isEmpty() ? "" : " · " + note));
+                        row.put("blockIndex", blkIdx);
+                        row.put("timestamp", ts);
+                        row.put("status", "OK #" + blkIdx);
+                        row.put("fee", 0.0);
+                        row.put("delta", roundCoins(amount));
+                        entries.add(row);
+                    }
+                } else if (("REGISTER_NAME".equals(type) || "UPDATE_NAME".equals(type))
+                        && walletAddress.equals(from)) {
+                    gasTotal = roundCoins(gasTotal + fee);
+                    Map<String, Object> row = JsonCodec.obj();
+                    row.put("id", JsonCodec.getString(tx, "id", ""));
+                    row.put("kind", "UPDATE_NAME".equals(type) ? "Actualizo" : "Registro");
+                    row.put("detail", name);
+                    row.put("blockIndex", blkIdx);
+                    row.put("timestamp", ts);
+                    row.put("status", "OK #" + blkIdx);
+                    row.put("fee", fee);
+                    row.put("delta", roundCoins(-fee));
+                    entries.add(row);
+                }
+            }
+        }
+
+        Map<String, Object> result = JsonCodec.obj();
+        result.put("balance", getBalance(walletAddress));
+        result.put("incomingTotal", incoming);
+        result.put("outgoingTotal", outgoing);
+        result.put("gasTotal", gasTotal);
+        result.put("pendingCount", pendingCount);
+        result.put("entries", new ArrayList<Object>(entries));
+        return result;
+    }
+
+    private static String shortHex(String s) {
+        if (s == null || s.isEmpty()) return "-";
+        return s.length() > 10 ? s.substring(0, 8) + "…" : s;
+    }
+
+    public synchronized Map<String, Object> getExportBlocksDoc() {
+        Map<String, Object> doc = JsonCodec.obj();
+        doc.put("networkId", networkId);
+        doc.put("height", (long) getHeaderHeight());
+        doc.put("fullBlocksLoaded", (long) getChainHeight());
+        doc.put("difficulty", (long) difficulty);
+        doc.put("blockIntervalMs", minBlockIntervalMs);
+        doc.put("exportedAt", System.currentTimeMillis());
+        doc.put("pendingCount", (long) mempool.size());
+        doc.put("pendingTransactions", new ArrayList<Object>(mempool.values()));
+        doc.put("blocks", new ArrayList<Object>(fullChain));
+        return doc;
+    }
+
     public synchronized List<Map<String, Object>> getRecentBlocksSummary(int limit) {
         return getRecentBlocksSummary(limit, null);
     }
@@ -479,6 +739,8 @@ public final class ChainCore {
         Map<String, Object> row = JsonCodec.obj();
         row.put("index", idx);
         row.put("hash", JsonCodec.getString(h, "hash", ""));
+        row.put("previousHash", JsonCodec.getString(h, "previousHash", ""));
+        row.put("merkleRoot", JsonCodec.getString(h, "merkleRoot", ""));
         row.put("txCount", JsonCodec.getLong(h, "txCount", 0L));
         row.put("difficulty", JsonCodec.getLong(h, "difficulty", 0L));
         row.put("timestamp", JsonCodec.getLong(h, "timestamp", 0L));
@@ -589,9 +851,20 @@ public final class ChainCore {
         headers.clear();
         balances.clear();
         names.clear();
+        previousNames.clear();
         for (Map<String, Object> b : fullChain) {
             headers.add(extractHeader(b));
             applyBlockState(b);
+            List<Object> txs = JsonCodec.getList(b, "transactions");
+            if (txs != null) {
+                for (Object txObj : txs) {
+                    if (txObj instanceof Map) {
+                        @SuppressWarnings("unchecked")
+                        String tid = JsonCodec.getString((Map<String, Object>) txObj, "id", null);
+                        if (tid != null) mempool.remove(tid);
+                    }
+                }
+            }
         }
         return true;
     }
@@ -751,7 +1024,47 @@ public final class ChainCore {
             index = JsonCodec.getLong(latest, "index", 0L) + 1L;
             prevHash = JsonCodec.getString(latest, "hash", ZERO_HASH);
             timestamp = Math.max(System.currentTimeMillis(), JsonCodec.getLong(latest, "timestamp", 0L));
-            txs.add(buildRewardTx(minerAddress, DEFAULT_MINING_REWARD, index, timestamp));
+
+            // Select valid pending transactions from mempool sorted by nonce & timestamp
+            List<Map<String, Object>> candidates = new ArrayList<>(mempool.values());
+            candidates.sort((a, b) -> {
+                int c = Long.compare(JsonCodec.getLong(a, "nonce", 0L), JsonCodec.getLong(b, "nonce", 0L));
+                return c != 0 ? c : Long.compare(JsonCodec.getLong(a, "timestamp", 0L), JsonCodec.getLong(b, "timestamp", 0L));
+            });
+            Map<String, Double> workBalances = new HashMap<>(balances);
+            Map<String, String> workOwners = new HashMap<>();
+            for (Map.Entry<String, Map<String, Object>> e : names.entrySet()) {
+                workOwners.put(e.getKey(), JsonCodec.getString(e.getValue(), "owner", ""));
+            }
+            double totalFees = 0.0;
+            for (Map<String, Object> tx : candidates) {
+                if (!verifyIncomingTxBasic(tx)) continue;
+                String type = JsonCodec.getString(tx, "type", "");
+                String from = JsonCodec.getString(tx, "from", "");
+                double fee = JsonCodec.getDouble(tx, "fee", 0.0);
+                double amt = JsonCodec.getDouble(tx, "amount", 0.0);
+                double avail = workBalances.getOrDefault(from, 0.0);
+                if ("TRANSFER".equals(type)) {
+                    double need = roundCoins(amt + fee);
+                    if (avail + 1e-12 < need) continue;
+                    String to = JsonCodec.getString(tx, "to", "");
+                    workBalances.put(from, roundCoins(avail - need));
+                    workBalances.put(to, roundCoins(workBalances.getOrDefault(to, 0.0) + amt));
+                    totalFees = roundCoins(totalFees + fee);
+                    txs.add(tx);
+                } else if ("REGISTER_NAME".equals(type) || "UPDATE_NAME".equals(type)) {
+                    if (avail + 1e-12 < fee) continue;
+                    String normName = JsonCodec.getString(tx, "name", "").trim().toLowerCase();
+                    String existingOwner = workOwners.get(normName);
+                    if ("REGISTER_NAME".equals(type) && existingOwner != null) continue;
+                    if ("UPDATE_NAME".equals(type) && (existingOwner == null || !existingOwner.equals(from))) continue;
+                    workBalances.put(from, roundCoins(avail - fee));
+                    workOwners.put(normName, from);
+                    totalFees = roundCoins(totalFees + fee);
+                    txs.add(tx);
+                }
+            }
+            txs.add(buildRewardTx(minerAddress, roundCoins(DEFAULT_MINING_REWARD + totalFees), index, timestamp));
         }
 
         String merkleRoot = computeMerkleRoot(txs);

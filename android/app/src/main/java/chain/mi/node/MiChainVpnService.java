@@ -51,6 +51,7 @@ public final class MiChainVpnService extends VpnService {
     public static final String ACTION_START = "chain.mi.node.ACTION_START";
     public static final String ACTION_STOP = "chain.mi.node.ACTION_STOP";
     public static final String ACTION_RECONNECT = "chain.mi.node.ACTION_RECONNECT";
+    public static final String ACTION_SET_MODE = "chain.mi.node.ACTION_SET_MODE";
     public static final String PREFS_NAME = "mi_chain_prefs";
     public static final String KEY_PAIRING_TOKEN = "pairing_token";
     public static final String KEY_HYBRID_MODE = "hybrid_mode";
@@ -101,16 +102,31 @@ public final class MiChainVpnService extends VpnService {
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (ACTION_SET_MODE.equals(action) && isRunning && engine != null) {
+            applyModeOnlyAsync();
+            return START_STICKY;
+        }
         if (ACTION_RECONNECT.equals(action) && isRunning && engine != null) {
-            applyPrefsToRunningEngine();
+            new Thread(this::applyPrefsToRunningEngine, "mi-chain-apply-prefs").start();
             return START_STICKY;
         }
         if (!isRunning) {
             startAll();
         } else if (engine != null) {
-            applyPrefsToRunningEngine();
+            applyModeOnlyAsync();
         }
         return START_STICKY;
+    }
+
+    private void applyModeOnlyAsync() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String hybridMode = prefs.getString(KEY_HYBRID_MODE, HybridModePolicy.MODE_AUTO);
+        new Thread(() -> {
+            P2PNodeEngine eng = this.engine;
+            if (eng == null) return;
+            eng.updateHybridState(HybridModePolicy.PROFILE_MOBILE, hybridMode, detectCharging(), detectNetworkType());
+            refreshStatus();
+        }, "mi-chain-set-mode").start();
     }
 
     @Override
