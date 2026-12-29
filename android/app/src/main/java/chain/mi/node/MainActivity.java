@@ -59,6 +59,7 @@ public final class MainActivity extends Activity {
     private RadioButton modeLight;
     private RadioButton modeFull;
     private boolean showPrivateKey = false;
+    private boolean prefsReady = false;
     private Wallet localWallet;
 
     private final Runnable uiTick = new Runnable() {
@@ -75,6 +76,7 @@ public final class MainActivity extends Activity {
         localWallet = Wallet.loadOrCreate(new File(getFilesDir(), "wallet.json"));
         buildUi();
         loadPrefs();
+        prefsReady = true;
         if (Build.VERSION.SDK_INT >= 33
                 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
@@ -112,7 +114,7 @@ public final class MainActivity extends Activity {
         scroll.addView(root);
 
         root.addView(label("Mi-Chain · Nodo P2P Cifrado", 22, "#f8fafc", true));
-        root.addView(label("v1.0.6 · Auto-descubrimiento cifrado · Rotacion VPS", 13, "#94a3b8", false));
+        root.addView(label("v1.0.7 · Auto-descubrimiento Wi-Fi · Rotacion VPS", 13, "#94a3b8", false));
 
         // Status & countdown card
         LinearLayout statusCard = card();
@@ -177,6 +179,13 @@ public final class MainActivity extends Activity {
         rg.addView(modeAuto);
         rg.addView(modeLight);
         rg.addView(modeFull);
+        rg.setOnCheckedChangeListener((group, checkedId) -> {
+            if (!prefsReady) return;
+            saveModePref();
+            if (MiChainVpnService.isRunning) {
+                launchVpnService(MiChainVpnService.ACTION_RECONNECT);
+            }
+        });
         cfgCard.addView(rg);
         root.addView(cfgCard);
 
@@ -332,8 +341,27 @@ public final class MainActivity extends Activity {
             }
         }
 
+        String mStateRaw = String.valueOf(snap.get("miningState"));
+        String reasonRaw = mode != null ? String.valueOf(mode.get("reason")) : "";
+        String batStr = snap.get("batteryPct") instanceof Number && ((Number) snap.get("batteryPct")).intValue() >= 0
+                ? " (" + ((Number) snap.get("batteryPct")).intValue() + "%)" : "";
+        String mState;
+        if ("hashing".equals(mStateRaw)) mState = "Minando ahora (" + snap.get("hashRateHps") + " H/s)";
+        else if ("waiting_interval".equals(mStateRaw)) mState = "Activa (esperando " + countdown + ")";
+        else if ("waiting_sync".equals(mStateRaw)) mState = "Sincronizando cadena...";
+        else if ("ready".equals(mStateRaw)) mState = "Lista para minar #" + snap.get("nextBlockIndex");
+        else if ("configured_light".equals(reasonRaw)) mState = "Pausada (elegiste Solo Ligero)";
+        else if ("mobile_on_battery".equals(reasonRaw)) mState = "En espera: conecta el cargador" + batStr;
+        else if ("mobile_metered_network".equals(reasonRaw)) mState = "En espera: conectate a Wi-Fi";
+        else if ("mobile_battery_and_metered".equals(reasonRaw)) mState = "En espera: bateria + datos" + batStr;
+        else mState = "Pausada (modo ligero)";
+
         Map<String, Object> vps = (Map<String, Object>) snap.get("vps");
-        String vpsRole = "En espera (al cargar + Wi-Fi eres VPS)";
+        String vpsRole = "configured_light".equals(reasonRaw)
+                ? "En espera (Solo Ligero)"
+                : ("mobile_on_battery".equals(reasonRaw)
+                    ? "En espera (cargador desconectado" + batStr + ")"
+                    : "En espera (al cargar + Wi-Fi eres VPS)");
         if (vps != null) {
             String r = String.valueOf(vps.get("selfRole"));
             Object pool = vps.get("poolSize");
@@ -351,7 +379,7 @@ public final class MainActivity extends Activity {
                         + "Cadena:    Bloque #" + snap.get("chainHeight") + " (minados aqui: " + snap.get("blocksMined") + ")\n"
                         + "Saldo:     " + snap.get("balance") + " tokens (2/bloque)\n"
                         + "Cadencia:  " + intervalLabel + " | Prox #" + snap.get("nextBlockIndex") + ": " + countdown + "\n"
-                        + "Mineria:   " + mState + " (" + snap.get("hashRateHps") + " H/s)"
+                        + "Mineria:   " + mState
         );
 
         diagText.setText("Estado: " + snap.get("lastEvent"));

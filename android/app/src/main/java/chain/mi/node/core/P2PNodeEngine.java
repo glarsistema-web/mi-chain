@@ -129,6 +129,13 @@ public final class P2PNodeEngine {
         this.localMode = localMode;
     }
 
+    public void setLastEvent(String event) {
+        if (event != null && !event.isEmpty()) {
+            this.lastEvent = event;
+            notifyListener();
+        }
+    }
+
     public void setBootstrapTargets(List<String> endpoints) {
         bootstrapEndpoints.clear();
         rejectedTargets.clear();
@@ -147,11 +154,7 @@ public final class P2PNodeEngine {
             }
         }
         if (bootstrapEndpoints.isEmpty()) {
-            if (!rejectedTargets.isEmpty()) {
-                lastEvent = "Conexion no cifrada bloqueada (solo se permite enlace cifrado wss:// / chain://)";
-            } else {
-                lastEvent = "Buscando nodos semilla cifrados (agrega token chain:// para emparejar)";
-            }
+            lastEvent = "Escuchando Wi-Fi para descubrir tu PC cifrado...";
         } else {
             lastEvent = "Conectando por canal cifrado P2P (" + bootstrapEndpoints.size() + " semilla(s))";
         }
@@ -209,13 +212,9 @@ public final class P2PNodeEngine {
     public void start() {
         if (!running.compareAndSet(false, true)) return;
         if (bootstrapEndpoints.isEmpty()) {
-            if (!rejectedTargets.isEmpty()) {
-                lastEvent = "Bootstrap rechazado: " + rejectedTargets.get(0);
-            } else {
-                lastEvent = "Sin nodo bootstrap configurado";
-            }
+            lastEvent = "Escuchando Wi-Fi (UDP 41234) para encontrar tu PC...";
         } else {
-            lastEvent = "Conectando a " + bootstrapEndpoints.get(0);
+            lastEvent = "Conectando a " + bootstrapEndpoints.size() + " nodo(s) cifrado(s)";
         }
         supervisorThread = new Thread(this::supervisorLoop, "mi-chain-supervisor");
         supervisorThread.setDaemon(true);

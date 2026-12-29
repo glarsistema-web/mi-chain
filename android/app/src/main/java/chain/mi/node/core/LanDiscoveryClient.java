@@ -2,16 +2,18 @@ package chain.mi.node.core;
 
 import java.net.DatagramPacket;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.MulticastSocket;
+import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
+import java.util.Enumeration;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Zero-config LAN encrypted peer discovery matching discovery.js.
- * Listens on UDP multicast 239.255.77.88:41234, verifies ECDSA secp256k1 beacons,
- * pins the advertised TLS certificate SHA-256 fingerprint, and hands wss://<lan-ip>:<tlsPort>
- * directly to P2PNodeEngine — no plaintext ws://, no manual IP typing.
+ * Joins multicast 239.255.77.88:41234 explicitly on every non-VPN IPv4 interface
+ * (wlan0, eth0, etc.) AND receives subnet UDP broadcasts on port 41234.
  */
 public final class LanDiscoveryClient {
     public static final String MULTICAST_GROUP = "239.255.77.88";
@@ -22,17 +24,27 @@ public final class LanDiscoveryClient {
         void onBeaconVerified(String wssUrl, String tlsCertSha256, String nodeId, long chainHeight, boolean relayCapable);
     }
 
+    public interface DiagnosticListener {
+        void onDiscoveryStatus(String message);
+    }
+
     private final ChainCore chain;
     private final String selfNodeId;
     private final BeaconListener listener;
+    private final DiagnosticListener diagListener;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile MulticastSocket socket;
     private volatile Thread thread;
 
     public LanDiscoveryClient(ChainCore chain, String selfNodeId, BeaconListener listener) {
+        this(chain, selfNodeId, listener, null);
+    }
+
+    public LanDiscoveryClient(ChainCore chain, String selfNodeId, BeaconListener listener, DiagnosticListener diagListener) {
         this.chain = chain;
         this.selfNodeId = selfNodeId;
         this.listener = listener;
+        this.diagListener = diagListener;
     }
 
     public void start() {
@@ -54,13 +66,45 @@ public final class LanDiscoveryClient {
         if (thread != null) thread.interrupt();
     }
 
+    private void emitDiag(String msg) {
+        if (diagListener != null) diagListener.onDiscoveryStatus(msg);
+    }
+
     private void listenLoop() {
         try {
-            MulticastSocket ms = new MulticastSocket(MULTICAST_PORT);
-            this.socket = ms;
+            MulticastSocket ms = new MulticastSocket(null);
             ms.setReuseAddress(true);
+            ms.bind(new InetSocketAddress("0.0.0.0", MULTICAST_PORT));
+            this.socket = ms;
+
             InetAddress group = InetAddress.getByName(MULTICAST_GROUP);
-            ms.joinGroup(group);
+            InetSocketAddress groupSockAddr = new InetSocketAddress(group, MULTICAST_PORT);
+            int joined = 0;
+            try {
+                Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+                while (ifaces != null && ifaces.hasMoreElements()) {
+                    NetworkInterface ni = ifaces.nextElement();
+                    if (!ni.isUp() || ni.isLoopback() || !ni.supportsMulticast()) continue;
+                    String niName = ni.getName() != null ? ni.getName().toLowerCase() : "";
+                    // Skip VPN tunnel interfaces so multicast binds directly to Wi-Fi / Ethernet.
+                    if (niName.startsWith("tun") || niName.startsWith("ppp")) continue;
+                    try {
+                        ms.joinGroup(groupSockAddr, ni);
+                        joined++;
+                    } catch (Exception ignored) {
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            if (joined == 0) {
+                try {
+                    ms.joinGroup(group);
+                    joined = 1;
+                } catch (Exception ignored) {
+                }
+            }
+
+            emitDiag("Escuchando Wi-Fi (UDP 41234, interfaces=" + joined + ")");
             ms.setSoTimeout(3_000);
             byte[] buf = new byte[4096];
             while (running.get()) {
@@ -76,7 +120,8 @@ public final class LanDiscoveryClient {
                 } catch (Exception ignored) {
                 }
             }
-        } catch (Exception ignored) {
+        } catch (Exception e) {
+            emitDiag("Error escucha Wi-Fi: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
         }
     }
 

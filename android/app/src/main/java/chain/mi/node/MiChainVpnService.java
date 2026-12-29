@@ -123,6 +123,10 @@ public final class MiChainVpnService extends VpnService {
         String token = prefs.getString(KEY_PAIRING_TOKEN, "");
         String hybridMode = prefs.getString(KEY_HYBRID_MODE, HybridModePolicy.MODE_AUTO);
         JoinToken joined = parseEncryptedTargets(token);
+        // If legacy ws:// was purged, clear it cleanly from SharedPreferences too.
+        if (!token.isEmpty() && joined.peers.isEmpty()) {
+            prefs.edit().remove(KEY_PAIRING_TOKEN).apply();
+        }
         P2PNodeEngine eng = this.engine;
         if (eng == null) return;
         eng.setLocalMode(false); // Strictly encrypted wss:// only in production Android app.
@@ -136,9 +140,21 @@ public final class MiChainVpnService extends VpnService {
         StringBuilder combined = new StringBuilder();
         if (rawToken != null && !rawToken.trim().isEmpty()) {
             String t = rawToken.trim();
-            // Purge any legacy plaintext ws:// configuration.
-            if (!t.toLowerCase().startsWith("ws://")) {
-                combined.append(t);
+            String low = t.toLowerCase();
+            // Purge any legacy plaintext ws:// token (even if wrapped inside chain://).
+            if (!low.startsWith("ws://")) {
+                try {
+                    JoinToken probe = JoinToken.parse(t);
+                    boolean hasPlainWs = false;
+                    for (String p : probe.peers) {
+                        if (p != null && p.toLowerCase().startsWith("ws://")) {
+                            hasPlainWs = true;
+                            break;
+                        }
+                    }
+                    if (!hasPlainWs) combined.append(t);
+                } catch (Exception ignored) {
+                }
             }
         }
         if (combined.length() == 0 && DEFAULT_ENCRYPTED_SEEDS.length > 0) {
@@ -218,9 +234,17 @@ public final class MiChainVpnService extends VpnService {
             }
         } catch (Exception ignored) {
         }
-        lanDiscovery = new LanDiscoveryClient(eng.chain, eng.wallet.nodeId,
+        lanDiscovery = new LanDiscoveryClient(
+                eng.chain,
+                eng.wallet.nodeId,
                 (wssUrl, certPin, nodeId, height, relayCapable) ->
-                        eng.registerDiscoveredSeed(wssUrl, certPin, "LAN"));
+                        eng.registerDiscoveredSeed(wssUrl, certPin, "LAN"),
+                statusMsg -> {
+                    if (eng.getHandshakedPeerCount() == 0) {
+                        eng.setLastEvent(statusMsg);
+                    }
+                }
+        );
         lanDiscovery.start();
 
         // Fetch rotating signed wss:// seed list for 4G/5G connectivity outside Wi-Fi.
@@ -422,6 +446,15 @@ public final class MiChainVpnService extends VpnService {
         }
     }
 
+    private int detectBatteryPct() {
+        Intent sticky = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+        if (sticky == null) return -1;
+        int level = sticky.getIntExtra(BatteryManager.EXTRA_LEVEL, -1);
+        int scale = sticky.getIntExtra(BatteryManager.EXTRA_SCALE, -1);
+        if (level < 0 || scale <= 0) return -1;
+        return Math.round((level * 100f) / scale);
+    }
+
     private boolean detectCharging() {
         Intent sticky = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         return parseCharging(sticky);
@@ -457,6 +490,7 @@ public final class MiChainVpnService extends VpnService {
         P2PNodeEngine eng = engine;
         if (eng == null) return;
         Map<String, Object> snap = eng.getStatusSnapshot();
+        snap.put("batteryPct", detectBatteryPct());
         activeSnapshot = snap;
         long now = System.currentTimeMillis();
         if (now - lastNotifUpdateMs >= 2_000L) {

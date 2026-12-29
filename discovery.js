@@ -5,6 +5,7 @@ const dgram = require('dgram');
 const EventEmitter = require('events');
 const fs = require('fs');
 const net = require('net');
+const os = require('os');
 const path = require('path');
 const tls = require('tls');
 
@@ -299,6 +300,41 @@ function isLanIpv4(addr) {
   return false;
 }
 
+function ipv4ToInt(ip) {
+  return ip.split('.').reduce((acc, oct) => ((acc << 8) | (Number(oct) & 0xff)) >>> 0, 0);
+}
+
+function intToIpv4(num) {
+  return [
+    (num >>> 24) & 0xff,
+    (num >>> 16) & 0xff,
+    (num >>> 8) & 0xff,
+    num & 0xff,
+  ].join('.');
+}
+
+function getLanBroadcastTargets() {
+  const targets = [];
+  const ifaces = os.networkInterfaces();
+  for (const name of Object.keys(ifaces)) {
+    const list = ifaces[name] || [];
+    for (const info of list) {
+      if (!info || info.internal || info.family !== 'IPv4') continue;
+      if (!isLanIpv4(info.address)) continue;
+      // Skip link-local 169.254.x.x
+      if (info.address.startsWith('169.254.')) continue;
+      let broadcast = null;
+      if (info.netmask) {
+        const ipNum = ipv4ToInt(info.address);
+        const maskNum = ipv4ToInt(info.netmask);
+        broadcast = intToIpv4((ipNum | (~maskNum >>> 0)) >>> 0);
+      }
+      targets.push({ address: info.address, broadcast, iface: name });
+    }
+  }
+  return targets;
+}
+
 class LanDiscoveryService extends EventEmitter {
   constructor({
     wallet,
@@ -440,13 +476,57 @@ class LanDiscoveryService extends EventEmitter {
   }
 
   sendBeacon() {
-    if (!this.running || !this.socket || !this.tlsPort) return;
+    if (!this.running || !this.tlsPort) return;
     if (!this.getRelayEligible()) return;
+    let buf;
     try {
-      const buf = Buffer.from(JSON.stringify(this.buildBeacon()), 'utf8');
-      this.socket.send(buf, 0, buf.length, this.multicastPort, this.multicastGroup, () => {});
+      buf = Buffer.from(JSON.stringify(this.buildBeacon()), 'utf8');
     } catch (_err) {
-      // Ignore transient network errors.
+      return;
+    }
+
+    const targets = getLanBroadcastTargets();
+    if (targets.length === 0 && this.socket) {
+      try {
+        this.socket.send(buf, 0, buf.length, this.multicastPort, this.multicastGroup, () => {});
+      } catch (_err) {
+        // Ignore.
+      }
+      return;
+    }
+
+    // Bind one ephemeral UDP socket per LAN interface (Windows multi-NIC fix:
+    // ensures multicast AND subnet broadcast physically leave on Wi-Fi, not just WSL/VPN).
+    for (const t of targets) {
+      let tx;
+      try {
+        tx = dgram.createSocket({ type: 'udp4' });
+        tx.on('error', () => {
+          try { tx.close(); } catch (_e) {}
+        });
+        tx.bind({ address: t.address, port: 0 }, () => {
+          let pending = 1;
+          const done = () => {
+            pending -= 1;
+            if (pending <= 0) {
+              try { tx.close(); } catch (_e) {}
+            }
+          };
+          try { tx.setMulticastTTL(2); } catch (_e) {}
+          try { tx.setMulticastInterface(t.address); } catch (_e) {}
+          try { tx.setBroadcast(true); } catch (_e) {}
+
+          if (t.broadcast) {
+            pending += 1;
+            tx.send(buf, 0, buf.length, this.multicastPort, t.broadcast, done);
+          }
+          tx.send(buf, 0, buf.length, this.multicastPort, this.multicastGroup, done);
+        });
+      } catch (_err) {
+        if (tx) {
+          try { tx.close(); } catch (_e) {}
+        }
+      }
     }
   }
 
