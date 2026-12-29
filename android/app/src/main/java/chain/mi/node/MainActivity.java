@@ -325,7 +325,6 @@ public final class MainActivity extends Activity {
         Map<String, Object> snap = MiChainVpnService.activeSnapshot;
         Map<String, Object> mode = (Map<String, Object>) snap.get("mode");
         boolean mining = mode != null && Boolean.TRUE.equals(mode.get("miningAllowed"));
-        String mState = String.valueOf(snap.get("miningState"));
         String countdown = String.valueOf(snap.get("nextBlockCountdown"));
         String intervalLabel = String.valueOf(snap.get("blockIntervalLabel"));
 
