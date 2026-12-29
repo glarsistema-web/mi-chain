@@ -28,6 +28,7 @@ const DEFAULT_BASE_GAS = Object.freeze({
 const DEFAULT_GAS_PRICE = 0.00001;
 const DEFAULT_MINING_REWARD = 2;
 const DEFAULT_BLOCK_INTERVAL_MS = 20 * 60 * 1000; // 1200000 ms (20 minutes)
+const MAX_REWARD_SPLITS = 32;
 const COIN_SCALE = 1e8;
 const DEFAULT_GENESIS_TIMESTAMP = 1700000000000;
 const MAX_BACKWARDS_TIMESTAMP_DRIFT_MS = 60000;
@@ -35,6 +36,49 @@ const MAX_BACKWARDS_TIMESTAMP_DRIFT_MS = 60000;
 function roundCoins(value) {
   const rounded = Math.round(value * COIN_SCALE) / COIN_SCALE;
   return rounded === 0 ? 0 : rounded;
+}
+
+function splitRewardAmounts(totalReward, primaryMinerAddress, activeMiners = []) {
+  const unique = [];
+  const seen = new Set();
+  const pushValid = (addr) => {
+    if (typeof addr !== 'string') return;
+    const norm = addr.trim().toLowerCase();
+    if (!isValidAddress(norm) || seen.has(norm)) return;
+    if (unique.length >= MAX_REWARD_SPLITS) return;
+    seen.add(norm);
+    unique.push(norm);
+  };
+  pushValid(primaryMinerAddress);
+  if (Array.isArray(activeMiners)) {
+    const others = [];
+    for (const a of activeMiners) {
+      if (typeof a === 'string') {
+        const norm = a.trim().toLowerCase();
+        if (isValidAddress(norm) && !seen.has(norm)) {
+          others.push(norm);
+        }
+      }
+    }
+    others.sort();
+    for (const a of others) pushValid(a);
+  }
+  const totalUnits = Math.round(roundCoins(totalReward) * COIN_SCALE);
+  if (totalUnits <= 0 || unique.length === 0) return [];
+  const count = unique.length;
+  const baseUnits = Math.floor(totalUnits / count);
+  const remainder = totalUnits - baseUnits * count;
+  const payouts = [];
+  for (let i = 0; i < count; i += 1) {
+    const units = i === 0 ? baseUnits + remainder : baseUnits;
+    if (units > 0) {
+      payouts.push({
+        address: unique[i],
+        amount: roundCoins(units / COIN_SCALE),
+      });
+    }
+  }
+  return payouts;
 }
 
 const ADDRESS_REGEX = /^[a-f0-9]{40}$/;
@@ -1908,7 +1952,19 @@ class Blockchain {
     this.pendingTransactions = kept;
   }
 
-  _preparePendingBlock(minerAddress) {
+  _buildRewardTransactions(primaryMinerAddress, totalRewardAmount, blockIndex, timestamp, activeMiners = []) {
+    const payouts = splitRewardAmounts(totalRewardAmount, primaryMinerAddress, activeMiners);
+    return payouts.map((p, idx) =>
+      this._buildRewardTransaction(
+        p.address,
+        p.amount,
+        idx === 0 ? blockIndex : blockIndex * 1000 + idx,
+        timestamp
+      )
+    );
+  }
+
+  _preparePendingBlock(minerAddress, activeMiners = []) {
     if (!isValidAddress(minerAddress)) {
       throw new Error(`Invalid miner address: ${minerAddress}`);
     }
@@ -1945,11 +2001,12 @@ class Blockchain {
       const rewardAmount = roundCoins(this.miningReward + nextFees);
       if (rewardAmount > 0) {
         candidateTxs.push(
-          this._buildRewardTransaction(
+          ...this._buildRewardTransactions(
             minerAddress,
             rewardAmount,
             blockIndex,
-            blockTimestamp
+            blockTimestamp,
+            activeMiners
           )
         );
       }
@@ -1977,11 +2034,12 @@ class Blockchain {
     const finalRewardAmount = roundCoins(this.miningReward + totalFees);
     if (finalRewardAmount > 0) {
       finalTransactions.push(
-        this._buildRewardTransaction(
+        ...this._buildRewardTransactions(
           minerAddress,
           finalRewardAmount,
           blockIndex,
-          blockTimestamp
+          blockTimestamp,
+          activeMiners
         )
       );
     }
@@ -1997,7 +2055,7 @@ class Blockchain {
     return { prevBlock, block, includedIds };
   }
 
-  minePendingTransactions(minerAddress) {
+  minePendingTransactions(minerAddress, options = {}) {
     if (!isValidAddress(minerAddress)) {
       throw new Error(`Invalid miner address: ${minerAddress}`);
     }
@@ -2011,7 +2069,8 @@ class Blockchain {
       throw err;
     }
 
-    const { block, includedIds } = this._preparePendingBlock(minerAddress);
+    const activeMiners = Array.isArray(options.activeMiners) ? options.activeMiners : [];
+    const { block, includedIds } = this._preparePendingBlock(minerAddress, activeMiners);
     block.mineBlock(this.difficulty);
 
     if (block.getSizeBytes() > this.maxBlockSize) {
@@ -2047,7 +2106,8 @@ class Blockchain {
       };
     }
 
-    const { prevBlock, block, includedIds } = this._preparePendingBlock(minerAddress);
+    const activeMiners = Array.isArray(options.activeMiners) ? options.activeMiners : [];
+    const { prevBlock, block, includedIds } = this._preparePendingBlock(minerAddress, activeMiners);
     const result = await block.mineBlockAsync(this.difficulty, options);
 
     if (result.cancelled || !result.mined) {
@@ -2245,8 +2305,12 @@ class Blockchain {
       return { valid: true, reason: null, nextState };
     }
 
-    if (rewardTxs.length > 1) {
-      return { valid: false, reason: 'Block may contain at most one REWARD transaction', nextState: null };
+    if (rewardTxs.length > MAX_REWARD_SPLITS) {
+      return {
+        valid: false,
+        reason: `Block may contain at most ${MAX_REWARD_SPLITS} REWARD transactions`,
+        nextState: null,
+      };
     }
 
     let totalFees = 0;
@@ -2264,24 +2328,37 @@ class Blockchain {
 
     const expectedReward = roundCoins(this.miningReward + totalFees);
     if (expectedReward > 0) {
-      if (rewardTxs.length !== 1) {
-        return { valid: false, reason: 'Block must contain exactly one REWARD transaction', nextState: null };
+      if (rewardTxs.length < 1) {
+        return { valid: false, reason: 'Block must contain at least one REWARD transaction', nextState: null };
       }
-      const rewardTx = rewardTxs[0];
-      const rewardValidation = rewardTx.validateDetailed(gasOpts);
-      if (!rewardValidation.valid) {
-        return { valid: false, reason: `Invalid REWARD transaction: ${rewardValidation.reason}`, nextState: null };
+      const seenRecipients = new Set();
+      let rewardUnitsSum = 0;
+      for (const rewardTx of rewardTxs) {
+        const rewardValidation = rewardTx.validateDetailed(gasOpts);
+        if (!rewardValidation.valid) {
+          return { valid: false, reason: `Invalid REWARD transaction: ${rewardValidation.reason}`, nextState: null };
+        }
+        if (seenRecipients.has(rewardTx.to)) {
+          return {
+            valid: false,
+            reason: `Block contains duplicate REWARD recipient: ${rewardTx.to}`,
+            nextState: null,
+          };
+        }
+        seenRecipients.add(rewardTx.to);
+        rewardUnitsSum += Math.round(rewardTx.amount * COIN_SCALE);
+        const applied = applyTransactionToState(rewardTx, nextState, block.index);
+        if (!applied.ok) {
+          return { valid: false, reason: applied.reason, nextState: null };
+        }
       }
-      if (rewardTx.amount !== expectedReward) {
+      const expectedUnits = Math.round(expectedReward * COIN_SCALE);
+      if (rewardUnitsSum !== expectedUnits) {
         return {
           valid: false,
-          reason: `REWARD amount (${rewardTx.amount}) does not match expected (${expectedReward})`,
+          reason: `REWARD sum (${roundCoins(rewardUnitsSum / COIN_SCALE)}) does not match expected (${expectedReward})`,
           nextState: null,
         };
-      }
-      const applied = applyTransactionToState(rewardTx, nextState, block.index);
-      if (!applied.ok) {
-        return { valid: false, reason: applied.reason, nextState: null };
       }
     } else if (rewardTxs.length !== 0) {
       return { valid: false, reason: 'Block must not contain a REWARD transaction when reward + fees is 0', nextState: null };

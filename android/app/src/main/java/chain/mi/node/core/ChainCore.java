@@ -27,6 +27,7 @@ public final class ChainCore {
     public static final int DEFAULT_DIFFICULTY = 3;
     public static final long DEFAULT_BLOCK_INTERVAL_MS = 20L * 60L * 1000L;
     public static final double DEFAULT_MINING_REWARD = 2.0;
+    public static final int MAX_REWARD_SPLITS = 32;
     public static final double DEFAULT_GAS_PRICE = 0.00001;
     public static final long DEFAULT_GAS_PER_BYTE = 10L;
     public static final long BASE_GAS_TRANSFER = 210L;
@@ -711,7 +712,7 @@ public final class ChainCore {
     private Map<String, Object> buildBlockSummaryRow(int i, String localWalletAddress) {
         Map<String, Object> h = headers.get(i);
         long idx = JsonCodec.getLong(h, "index", i);
-        String minerAddr = null;
+        List<String> miners = new ArrayList<>();
         if (i < fullChain.size()) {
             List<Object> txs = JsonCodec.getList(fullChain.get(i), "transactions");
             if (txs != null) {
@@ -720,16 +721,22 @@ public final class ChainCore {
                     @SuppressWarnings("unchecked")
                     Map<String, Object> tx = (Map<String, Object>) o;
                     if ("REWARD".equals(JsonCodec.getString(tx, "type", ""))) {
-                        minerAddr = JsonCodec.getString(tx, "to", null);
-                        break;
+                        String m = JsonCodec.getString(tx, "to", null);
+                        if (m != null && !miners.contains(m)) miners.add(m);
                     }
                 }
             }
         }
+        String minerAddr = miners.isEmpty() ? null : miners.get(0);
+        boolean localIncluded = localWalletAddress != null && miners.contains(localWalletAddress);
         String minerLabel;
         if (idx == 0L) {
             minerLabel = "Genesis";
-        } else if (minerAddr != null && localWalletAddress != null && minerAddr.equals(localWalletAddress)) {
+        } else if (miners.size() > 1) {
+            minerLabel = localIncluded
+                    ? ("Tu movil +" + (miners.size() - 1) + " activos")
+                    : (miners.size() + " mineros activos");
+        } else if (localIncluded) {
             minerLabel = "Tu movil";
         } else if (minerAddr != null && minerAddr.length() >= 10) {
             minerLabel = "Otro nodo (" + minerAddr.substring(0, 8) + "..)";
@@ -1008,11 +1015,15 @@ public final class ChainCore {
         return true;
     }
 
-    /**
-     * Mines a valid headerVersion=2 PoW block containing the 2-token REWARD tx.
-     * Exposes live nonce / hash-rate telemetry and stops immediately when shouldStop is set.
-     */
     public Map<String, Object> mineNextBlock(String minerAddress, AtomicBoolean shouldStop) {
+        return mineNextBlock(minerAddress, null, shouldStop);
+    }
+
+    /**
+     * Mines a valid headerVersion=2 PoW block containing valid mempool txs and
+     * cooperative REWARD payouts split equally across ALL active full miners.
+     */
+    public Map<String, Object> mineNextBlock(String minerAddress, List<String> activeMiners, AtomicBoolean shouldStop) {
         long index;
         String prevHash;
         long timestamp;
@@ -1064,7 +1075,38 @@ public final class ChainCore {
                     txs.add(tx);
                 }
             }
-            txs.add(buildRewardTx(minerAddress, roundCoins(DEFAULT_MINING_REWARD + totalFees), index, timestamp));
+            double totalReward = roundCoins(DEFAULT_MINING_REWARD + totalFees);
+            List<String> uniqueMiners = new ArrayList<>();
+            if (isValidAddress(minerAddress)) uniqueMiners.add(minerAddress.trim().toLowerCase());
+            if (activeMiners != null) {
+                List<String> sortedOthers = new ArrayList<>();
+                for (String a : activeMiners) {
+                    if (isValidAddress(a)) {
+                        String norm = a.trim().toLowerCase();
+                        if (!uniqueMiners.contains(norm) && !sortedOthers.contains(norm)) {
+                            sortedOthers.add(norm);
+                        }
+                    }
+                }
+                Collections.sort(sortedOthers);
+                for (String a : sortedOthers) {
+                    if (uniqueMiners.size() >= MAX_REWARD_SPLITS) break;
+                    uniqueMiners.add(a);
+                }
+            }
+            long totalUnits = Math.round(totalReward * 1e8);
+            int count = uniqueMiners.size();
+            if (totalUnits > 0L && count > 0) {
+                long baseUnits = totalUnits / count;
+                long rem = totalUnits - baseUnits * count;
+                for (int mi = 0; mi < count; mi++) {
+                    long u = mi == 0 ? baseUnits + rem : baseUnits;
+                    if (u > 0L) {
+                        long rNonce = mi == 0 ? index : index * 1000L + mi;
+                        txs.add(buildRewardTx(uniqueMiners.get(mi), roundCoins(u / 1e8), rNonce, timestamp));
+                    }
+                }
+            }
         }
 
         String merkleRoot = computeMerkleRoot(txs);

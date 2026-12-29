@@ -69,7 +69,7 @@ const POSITIONAL_MODES = Object.freeze({
 
 const VIEWER_SECURITY_HEADERS = Object.freeze({
   'Content-Security-Policy':
-    "default-src 'none'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; img-src data:; style-src 'unsafe-inline'; sandbox",
+    "default-src 'none'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; media-src 'self' data:; sandbox",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
   'Referrer-Policy': 'no-referrer',
@@ -77,6 +77,11 @@ const VIEWER_SECURITY_HEADERS = Object.freeze({
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cache-Control': 'no-store',
 });
+
+const SITE_BUNDLE_TYPE = 'mi-chain-site/1';
+const SITE_BUNDLE_FILENAME = 'mi-chain-site.bundle.json';
+const MAX_SITE_BUNDLE_FILES = 200;
+const MAX_SITE_BUNDLE_RAW_BYTES = 15 * 1024 * 1024;
 
 const PORTAL_SECURITY_HEADERS = Object.freeze({
   'Content-Security-Policy':
@@ -602,7 +607,7 @@ function buildConfig(argv = process.argv.slice(2), env = process.env) {
     .filter(Boolean);
 
   const api = String(flags.api || env.API || `http://127.0.0.1:${apiPort > 0 ? apiPort : 4001}`);
-  const file = flags.file || null;
+  const file = flags.file || flags.dir || flags.carpeta || null;
   const posName = posMode === 'publica' && positional[1] ? positional[1] : null;
   const name = flags.name || posName || null;
   const title = sanitizeTitle(flags.title || null);
@@ -990,7 +995,7 @@ function mapSafeContentType(fileName) {
   if (ext === '.html' || ext === '.htm') {
     return { contentType: 'text/html; charset=utf-8', safeName, attachment: false };
   }
-  if (ext === '.txt' || ext === '.md' || ext === '.log' || ext === '.svg') {
+  if (ext === '.txt' || ext === '.md' || ext === '.log' || ext === '.csv') {
     return { contentType: 'text/plain; charset=utf-8', safeName, attachment: false };
   }
   if (ext === '.json') {
@@ -999,7 +1004,179 @@ function mapSafeContentType(fileName) {
   if (ext === '.css') {
     return { contentType: 'text/css; charset=utf-8', safeName, attachment: false };
   }
+  if (ext === '.svg') {
+    return { contentType: 'image/svg+xml', safeName, attachment: false };
+  }
+  if (ext === '.png') {
+    return { contentType: 'image/png', safeName, attachment: false };
+  }
+  if (ext === '.jpg' || ext === '.jpeg') {
+    return { contentType: 'image/jpeg', safeName, attachment: false };
+  }
+  if (ext === '.gif') {
+    return { contentType: 'image/gif', safeName, attachment: false };
+  }
+  if (ext === '.webp') {
+    return { contentType: 'image/webp', safeName, attachment: false };
+  }
+  if (ext === '.ico') {
+    return { contentType: 'image/x-icon', safeName, attachment: false };
+  }
+  if (ext === '.woff2') {
+    return { contentType: 'font/woff2', safeName, attachment: false };
+  }
+  if (ext === '.woff') {
+    return { contentType: 'font/woff', safeName, attachment: false };
+  }
+  if (ext === '.ttf') {
+    return { contentType: 'font/ttf', safeName, attachment: false };
+  }
   return { contentType: 'application/octet-stream', safeName, attachment: true };
+}
+
+function normalizeSiteRelPath(rawRel) {
+  if (typeof rawRel !== 'string') return null;
+  const cleaned = rawRel.replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!cleaned || cleaned.includes('\0') || cleaned.length > 240) return null;
+  const parts = cleaned.split('/');
+  for (const seg of parts) {
+    if (!seg || seg === '.' || seg === '..' || /[\u0000-\u001f\u007f<>:"|?*]/.test(seg)) {
+      return null;
+    }
+  }
+  return parts.join('/');
+}
+
+function packDirectoryToSiteBundle(dirPath) {
+  const realRoot = assertNoSymlinkPath(dirPath, null, { expectDirectory: true });
+  const files = {};
+  let fileCount = 0;
+  let totalBytes = 0;
+
+  const walk = (currentDir, relPrefix) => {
+    const entries = fs.readdirSync(currentDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const ent of entries) {
+      if (ent.name.startsWith('.')) continue; // Skip .git, .env, hidden dotfiles
+      const fullPath = path.join(currentDir, ent.name);
+      const stat = fs.lstatSync(fullPath);
+      if (stat.isSymbolicLink()) continue;
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (stat.isDirectory()) {
+        walk(fullPath, rel);
+      } else if (stat.isFile()) {
+        const normRel = normalizeSiteRelPath(rel);
+        if (!normRel) continue;
+        if (fileCount >= MAX_SITE_BUNDLE_FILES) {
+          throw new Error(`La carpeta supera el limite de ${MAX_SITE_BUNDLE_FILES} archivos`);
+        }
+        const buf = fs.readFileSync(fullPath);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_SITE_BUNDLE_RAW_BYTES) {
+          throw new Error(`La carpeta supera el limite de ${Math.round(MAX_SITE_BUNDLE_RAW_BYTES / (1024 * 1024))} MB`);
+        }
+        const { contentType } = mapSafeContentType(ent.name);
+        const sha = require('crypto').createHash('sha256').update(buf).digest('hex');
+        files[normRel] = {
+          contentType,
+          size: buf.length,
+          sha256: sha,
+          encoding: 'base64',
+          data: buf.toString('base64'),
+        };
+        fileCount += 1;
+      }
+    }
+  };
+
+  walk(realRoot, '');
+  if (fileCount === 0) {
+    throw new Error('La carpeta seleccionada esta vacia');
+  }
+  let entry = 'index.html';
+  if (!files[entry]) {
+    const firstHtml = Object.keys(files).find((k) => k.toLowerCase().endsWith('.html') || k.toLowerCase().endsWith('.htm'));
+    entry = firstHtml || Object.keys(files)[0];
+  }
+  const bundle = {
+    type: SITE_BUNDLE_TYPE,
+    entry,
+    fileCount,
+    totalBytes,
+    files,
+  };
+  return {
+    buffer: Buffer.from(JSON.stringify(bundle), 'utf8'),
+    fileName: SITE_BUNDLE_FILENAME,
+    fileCount,
+    entry,
+    totalBytes,
+  };
+}
+
+function resolveSiteAssetFromReconstructed(rec, rawSubPath = '') {
+  const isCandidateBundle =
+    rec &&
+    (rec.fileName === SITE_BUNDLE_FILENAME ||
+      (rec.buffer && rec.buffer.length >= 20 && rec.buffer[0] === 0x7b));
+  if (isCandidateBundle) {
+    try {
+      const parsed = JSON.parse(rec.buffer.toString('utf8'));
+      if (parsed && parsed.type === SITE_BUNDLE_TYPE && parsed.files && typeof parsed.files === 'object') {
+        const cleanSub = normalizeSiteRelPath(String(rawSubPath || ''));
+        const entry = typeof parsed.entry === 'string' && parsed.files[parsed.entry] ? parsed.entry : 'index.html';
+        let targetKey = cleanSub || entry;
+        if (!parsed.files[targetKey] && cleanSub && parsed.files[`${cleanSub}/index.html`]) {
+          targetKey = `${cleanSub}/index.html`;
+        }
+        const asset = parsed.files[targetKey];
+        if (!asset || typeof asset.data !== 'string') {
+          return { isBundle: true, found: false, entry };
+        }
+        const dataBuf = Buffer.from(asset.data, 'base64');
+        if (typeof asset.sha256 === 'string' && HASH64_RE.test(asset.sha256)) {
+          const actual = require('crypto').createHash('sha256').update(dataBuf).digest('hex');
+          if (actual !== asset.sha256) {
+            throw new Error(`Bundled asset SHA-256 mismatch: ${targetKey}`);
+          }
+        }
+        const mapped = mapSafeContentType(path.basename(targetKey));
+        return {
+          isBundle: true,
+          found: true,
+          entry,
+          contentType: typeof asset.contentType === 'string' ? asset.contentType : mapped.contentType,
+          safeName: mapped.safeName,
+          attachment: mapped.attachment,
+          buffer: dataBuf,
+        };
+      }
+    } catch (err) {
+      if (err && err.message && err.message.startsWith('Bundled asset SHA-256')) throw err;
+    }
+  }
+  const mapped = mapSafeContentType(rec.fileName);
+  return {
+    isBundle: false,
+    found: true,
+    contentType: mapped.contentType,
+    safeName: mapped.safeName,
+    attachment: mapped.attachment,
+    buffer: rec.buffer,
+  };
+}
+
+function splitVerPath(afterVer) {
+  const idx = afterVer.indexOf('/');
+  if (idx < 0) {
+    return { rawName: decodeURIComponent(afterVer), subPath: '', hasTrailingSlash: false };
+  }
+  const rawName = decodeURIComponent(afterVer.slice(0, idx));
+  const rest = afterVer.slice(idx + 1);
+  return {
+    rawName,
+    subPath: rest ? decodeURIComponent(rest) : '',
+    hasTrailingSlash: true,
+  };
 }
 
 function readJsonBody(req, maxBytes = MAX_API_BODY_BYTES) {
@@ -1099,7 +1276,10 @@ function ensureBalanceForFee({ blockchain, wallet, p2p, requiredAmount, autoMine
     if (blockchain.getMsUntilNextBlock() > 0) {
       break;
     }
-    const rewardBlock = blockchain.minePendingTransactions(wallet.address);
+    const activeMiners = typeof p2p.getActiveMinerAddresses === 'function'
+      ? p2p.getActiveMinerAddresses(wallet.address)
+      : [wallet.address];
+    const rewardBlock = blockchain.minePendingTransactions(wallet.address, { activeMiners });
     p2p.broadcastBlock(rewardBlock);
     if (typeof saveChain === 'function') saveChain();
     minedBlocks.push(rewardBlock);
@@ -1121,7 +1301,10 @@ function tryMineOrQueue({ blockchain, wallet, p2p, tx, autoMine, saveChain = nul
   p2p.broadcastTransaction(tx);
   const waitMs = blockchain.getMsUntilNextBlock();
   if (autoMine && waitMs === 0) {
-    const block = blockchain.minePendingTransactions(wallet.address);
+    const activeMiners = typeof p2p.getActiveMinerAddresses === 'function'
+      ? p2p.getActiveMinerAddresses(wallet.address)
+      : [wallet.address];
+    const block = blockchain.minePendingTransactions(wallet.address, { activeMiners });
     p2p.broadcastBlock(block);
     if (typeof saveChain === 'function') saveChain();
     return {
@@ -1382,7 +1565,11 @@ function createMiningController({ config, wallet, blockchain, p2p, saveChain, lo
 
       state.miningNow = true;
       try {
+        const activeMiners = typeof p2p.getActiveMinerAddresses === 'function'
+          ? p2p.getActiveMinerAddresses(wallet.address)
+          : [wallet.address];
         const res = await blockchain.minePendingTransactionsAsync(wallet.address, {
+          activeMiners,
           yieldEvery: 2000,
           shouldStop: () => !state.active || shuttingDown || runGeneration !== gen,
         });
@@ -1899,7 +2086,7 @@ function createGatewayServer({ config, storage, blockchain, p2p, hybridModeContr
     }, body, method);
   };
 
-  const servePublicDomain = async (res, method, record) => {
+  const servePublicDomain = async (res, method, record, subPath = '', redirectSlashTo = null) => {
     let pubKey = typeof record.publicReadKey === 'string'
       ? record.publicReadKey.trim().toLowerCase()
       : '';
@@ -1935,17 +2122,25 @@ function createGatewayServer({ config, storage, blockchain, p2p, hybridModeContr
     }
 
     const rec = storage.reconstructFile(record.contentHash, pubKey, null);
-    const { contentType, safeName, attachment } = mapSafeContentType(rec.fileName);
+    const resolved = resolveSiteAssetFromReconstructed(rec, subPath);
+    if (resolved.isBundle && redirectSlashTo) {
+      endResponse(res, 302, { ...PORTAL_SECURITY_HEADERS, Location: redirectSlashTo }, '', method);
+      return;
+    }
+    if (!resolved.found) {
+      sendGatewayJson(res, 404, { error: `Asset not found in .chain folder: ${subPath}` }, method, VIEWER_SECURITY_HEADERS);
+      return;
+    }
     const headers = {
       ...VIEWER_SECURITY_HEADERS,
-      'Content-Type': contentType,
+      'Content-Type': resolved.contentType,
       'X-Chain-Domain': record.name,
       'X-Content-Hash': record.contentHash,
     };
-    if (attachment) {
-      headers['Content-Disposition'] = `attachment; filename="${safeName}"`;
+    if (resolved.attachment) {
+      headers['Content-Disposition'] = `attachment; filename="${resolved.safeName}"`;
     }
-    endResponse(res, 200, headers, rec.buffer, method);
+    endResponse(res, 200, headers, resolved.buffer, method);
   };
 
   const server = http.createServer(async (req, res) => {
@@ -1967,7 +2162,7 @@ function createGatewayServer({ config, storage, blockchain, p2p, hybridModeContr
           endResponse(res, 404, { ...PORTAL_SECURITY_HEADERS, 'Content-Type': 'text/html; charset=utf-8' }, html404, method);
           return;
         }
-        await servePublicDomain(res, method, record);
+        await servePublicDomain(res, method, record, pathname === '/' ? '' : pathname.slice(1));
         return;
       }
 
@@ -1981,7 +2176,7 @@ function createGatewayServer({ config, storage, blockchain, p2p, hybridModeContr
             endResponse(res, 404, { ...PORTAL_SECURITY_HEADERS, 'Content-Type': 'text/html; charset=utf-8' }, html404, method);
             return;
           }
-          await servePublicDomain(res, method, record);
+          await servePublicDomain(res, method, record, pathname === '/' ? '' : pathname.slice(1));
           return;
         }
       }
@@ -2058,7 +2253,7 @@ function createGatewayServer({ config, storage, blockchain, p2p, hybridModeContr
       }
 
       if (pathname.startsWith('/ver/')) {
-        const rawName = decodeURIComponent(pathname.slice('/ver/'.length));
+        const { rawName, subPath, hasTrailingSlash } = splitVerPath(pathname.slice('/ver/'.length));
         if (!isValidVirtualName(rawName)) {
           sendGatewayJson(res, 400, { error: 'Invalid virtual domain name' }, method, VIEWER_SECURITY_HEADERS);
           return;
@@ -2068,7 +2263,13 @@ function createGatewayServer({ config, storage, blockchain, p2p, hybridModeContr
           sendGatewayJson(res, 404, { error: 'Virtual domain not found' }, method, VIEWER_SECURITY_HEADERS);
           return;
         }
-        await servePublicDomain(res, method, record);
+        await servePublicDomain(
+          res,
+          method,
+          record,
+          subPath,
+          hasTrailingSlash ? null : `/ver/${encodeURIComponent(record.name)}/`
+        );
         return;
       }
 
@@ -2305,17 +2506,21 @@ function createApiServer({
           }
         }
         const rec = storage.reconstructFile(record.contentHash, pubKey, null);
-        const { contentType, safeName, attachment } = mapSafeContentType(rec.fileName);
+        const resolved = resolveSiteAssetFromReconstructed(rec, pathname === '/' ? '' : pathname.slice(1));
+        if (!resolved.found) {
+          sendJson(res, 404, { error: 'Asset not found in .chain folder' }, VIEWER_SECURITY_HEADERS);
+          return;
+        }
         const headers = {
           ...VIEWER_SECURITY_HEADERS,
-          'Content-Type': contentType,
-          'Content-Length': rec.buffer.length,
+          'Content-Type': resolved.contentType,
+          'Content-Length': resolved.buffer.length,
           'X-Chain-Domain': record.name,
           'X-Content-Hash': record.contentHash,
         };
-        if (attachment) headers['Content-Disposition'] = `attachment; filename="${safeName}"`;
+        if (resolved.attachment) headers['Content-Disposition'] = `attachment; filename="${resolved.safeName}"`;
         res.writeHead(200, headers);
-        res.end(method === 'HEAD' ? undefined : rec.buffer);
+        res.end(method === 'HEAD' ? undefined : resolved.buffer);
         return;
       }
 
@@ -2390,7 +2595,7 @@ function createApiServer({
 
       if (method === 'GET' && pathname.startsWith('/ver/')) {
         isViewerRoute = true;
-        const rawName = decodeURIComponent(pathname.slice('/ver/'.length));
+        const { rawName, subPath, hasTrailingSlash } = splitVerPath(pathname.slice('/ver/'.length));
         if (!isValidVirtualName(rawName)) {
           sendJson(res, 400, { error: 'Invalid virtual domain name' }, VIEWER_SECURITY_HEADERS);
           return;
@@ -2433,19 +2638,32 @@ function createApiServer({
         }
 
         const rec = storage.reconstructFile(record.contentHash, keyHex, null);
-        const { contentType, safeName, attachment } = mapSafeContentType(rec.fileName);
+        const resolved = resolveSiteAssetFromReconstructed(rec, subPath);
+        if (resolved.isBundle && !hasTrailingSlash) {
+          const q = reqUrl.search || '';
+          res.writeHead(302, {
+            ...PORTAL_SECURITY_HEADERS,
+            Location: `/ver/${encodeURIComponent(record.name)}/${q}`,
+          });
+          res.end();
+          return;
+        }
+        if (!resolved.found) {
+          sendJson(res, 404, { error: `Asset not found in .chain folder: ${subPath}` }, VIEWER_SECURITY_HEADERS);
+          return;
+        }
         const headers = {
           ...VIEWER_SECURITY_HEADERS,
-          'Content-Type': contentType,
-          'Content-Length': rec.buffer.length,
+          'Content-Type': resolved.contentType,
+          'Content-Length': resolved.buffer.length,
           'X-Chain-Domain': record.name,
           'X-Content-Hash': record.contentHash,
         };
-        if (attachment) {
-          headers['Content-Disposition'] = `attachment; filename="${safeName}"`;
+        if (resolved.attachment) {
+          headers['Content-Disposition'] = `attachment; filename="${resolved.safeName}"`;
         }
         res.writeHead(200, headers);
-        res.end(rec.buffer);
+        res.end(resolved.buffer);
         return;
       }
 
@@ -2697,7 +2915,10 @@ function createApiServer({
       if (method === 'POST' && pathname === '/mine') {
         if (rejectIfLightMode(res)) return;
         try {
-          const block = blockchain.minePendingTransactions(wallet.address);
+          const activeMiners = typeof p2p.getActiveMinerAddresses === 'function'
+            ? p2p.getActiveMinerAddresses(wallet.address)
+            : [wallet.address];
+          const block = blockchain.minePendingTransactions(wallet.address, { activeMiners });
           p2p.broadcastBlock(block);
           persistChain();
           sendJson(res, 200, summarizeBlock(block, blockchain.getBalance(wallet.address)));
@@ -2817,14 +3038,24 @@ function createApiServer({
         }
 
         const resolvedPath = path.resolve(filePath);
-        if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
-          sendJson(res, 404, { error: `File not found: ${resolvedPath}` });
+        if (!fs.existsSync(resolvedPath)) {
+          sendJson(res, 404, { error: `Path not found: ${resolvedPath}` });
+          return;
+        }
+        const pathStat = fs.statSync(resolvedPath);
+        if (!pathStat.isFile() && !pathStat.isDirectory()) {
+          sendJson(res, 400, { error: `Path must be a file or directory: ${resolvedPath}` });
           return;
         }
 
         const keyBuf = parseOptionalEncryptionKey(body.encryptionKeyHex);
         const keyHex = keyBuf.toString('hex');
-        const storeResult = storage.storeFile(resolvedPath, keyBuf);
+        const storeResult = pathStat.isDirectory()
+          ? (() => {
+            const packed = packDirectoryToSiteBundle(resolvedPath);
+            return storage.storeBuffer(packed.buffer, packed.fileName, keyBuf);
+          })()
+          : storage.storeFile(resolvedPath, keyBuf);
         const { contentHash, manifest } = storeResult;
 
         broadcastStoredContent(p2p, storage, contentHash, manifest);
@@ -2942,12 +3173,22 @@ function createApiServer({
 
         if (body.filePath) {
           const resolvedPath = path.resolve(body.filePath);
-          if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
-            sendJson(res, 404, { error: `File not found: ${resolvedPath}` });
+          if (!fs.existsSync(resolvedPath)) {
+            sendJson(res, 404, { error: `Path not found: ${resolvedPath}` });
+            return;
+          }
+          const pathStat = fs.statSync(resolvedPath);
+          if (!pathStat.isFile() && !pathStat.isDirectory()) {
+            sendJson(res, 400, { error: `Path must be a file or directory: ${resolvedPath}` });
             return;
           }
           const keyBuf = parseOptionalEncryptionKey(body.encryptionKeyHex);
-          storeResult = storage.storeFile(resolvedPath, keyBuf);
+          storeResult = pathStat.isDirectory()
+            ? (() => {
+              const packed = packDirectoryToSiteBundle(resolvedPath);
+              return storage.storeBuffer(packed.buffer, packed.fileName, keyBuf);
+            })()
+            : storage.storeFile(resolvedPath, keyBuf);
           contentHash = storeResult.contentHash;
           encryptionKeyHex = keyBuf.toString('hex');
           broadcastStoredContent(p2p, storage, contentHash, storeResult.manifest);
@@ -3241,8 +3482,12 @@ async function runPublicaCommand(config) {
     try {
       if (config.file) {
         publishPath = path.resolve(config.file);
-        if (!fs.existsSync(publishPath) || !fs.statSync(publishPath).isFile()) {
-          throw new Error(`Archivo no encontrado: ${publishPath}`);
+        if (!fs.existsSync(publishPath)) {
+          throw new Error(`Archivo o carpeta no encontrado: ${publishPath}`);
+        }
+        const stPub = fs.statSync(publishPath);
+        if (!stPub.isFile() && !stPub.isDirectory()) {
+          throw new Error(`Ruta invalida (debe ser archivo o carpeta): ${publishPath}`);
         }
       } else {
         const profileObj = {

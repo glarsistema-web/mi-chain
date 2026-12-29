@@ -30,7 +30,7 @@ public final class LocalGatewayServer {
     private static final String CSP_VIEWER =
             "default-src 'none'; script-src 'none'; connect-src 'none'; object-src 'none'; "
                     + "frame-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; "
-                    + "img-src data:; style-src 'unsafe-inline'; sandbox";
+                    + "img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; media-src 'self' data:; sandbox";
     private static final String CSP_PORTAL =
             "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -142,7 +142,8 @@ public final class LocalGatewayServer {
                     sendText(out, 405, "Method Not Allowed", "text/plain; charset=utf-8", "Solo lectura", CSP_PORTAL);
                     return;
                 }
-                serveChainDomain(out, hostNoPort, null, "HEAD".equals(method));
+                String subPath = (path != null && path.length() > 1) ? URLDecoder.decode(path.substring(1), "UTF-8") : "";
+                serveChainDomain(out, hostNoPort, subPath, null, "HEAD".equals(method), null);
                 return;
             }
 
@@ -210,9 +211,21 @@ public final class LocalGatewayServer {
                 return;
             }
             if (path.startsWith("/ver/") && ("GET".equals(method) || "HEAD".equals(method))) {
-                String name = URLDecoder.decode(path.substring("/ver/".length()), "UTF-8").trim().toLowerCase();
+                String after = path.substring("/ver/".length());
+                int slashIdx = after.indexOf('/');
+                String name;
+                String subPath;
+                boolean hasSlash = slashIdx >= 0;
+                if (hasSlash) {
+                    name = URLDecoder.decode(after.substring(0, slashIdx), "UTF-8").trim().toLowerCase();
+                    subPath = URLDecoder.decode(after.substring(slashIdx + 1), "UTF-8");
+                } else {
+                    name = URLDecoder.decode(after, "UTF-8").trim().toLowerCase();
+                    subPath = "";
+                }
                 String key = parseQueryParam(query, "key");
-                serveChainDomain(out, name, key, "HEAD".equals(method));
+                String redirectSlash = hasSlash ? null : ("/ver/" + name + "/" + (query.isEmpty() ? "" : ("?" + query)));
+                serveChainDomain(out, name, subPath, key, "HEAD".equals(method), redirectSlash);
                 return;
             }
             if ("/blocks.json".equals(path) && ("GET".equals(method) || "HEAD".equals(method))) {
@@ -265,12 +278,20 @@ public final class LocalGatewayServer {
         }
     }
 
-    private void serveChainDomain(OutputStream out, String name, String keyHex, boolean headOnly) throws IOException {
+    private void serveChainDomain(OutputStream out, String name, String subPath, String keyHex,
+                                  boolean headOnly, String redirectSlashTo) throws IOException {
         try {
-            P2PNodeEngine.ResolvedContent rc = engine.fetchDomainContent(name, keyHex);
+            P2PNodeEngine.ResolvedContent rc = engine.fetchDomainAsset(name, subPath, keyHex);
             if (rc == null) {
                 sendText(out, 404, "Not Found", "text/plain; charset=utf-8",
-                        "Dominio .chain no encontrado en la red: " + name, CSP_PORTAL);
+                        "Recurso .chain no encontrado: " + name + (subPath == null || subPath.isEmpty() ? "" : "/" + subPath), CSP_PORTAL);
+                return;
+            }
+            if (rc.isSiteBundle && redirectSlashTo != null) {
+                String hdr = "HTTP/1.1 302 Found\r\nLocation: " + redirectSlashTo
+                        + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
                 return;
             }
             sendBytes(out, 200, "OK", rc.contentType, rc.data, CSP_VIEWER, headOnly, rc.fallbackPrevious);
@@ -351,7 +372,7 @@ public final class LocalGatewayServer {
         String modeText = "full".equals(mode.effectiveMode) ? "COMPLETO" : "LIGERO";
         return "<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.10</title>"
+                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.11</title>"
                 + "<style>:root{color-scheme:dark}*{box-sizing:border-box}"
                 + "body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;font-size:15px;line-height:1.4}"
                 + ".w{max-width:680px;margin:0 auto;padding:16px 14px 30px}"
@@ -371,7 +392,7 @@ public final class LocalGatewayServer {
                 + ".btn{display:inline-block;padding:6px 12px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;font-size:.84rem;font-weight:600}"
                 + ".muted{color:#64748b;font-size:.86rem}</style></head><body><div class=\"w\">"
                 + "<h1>Mi-Chain &middot; Nodo Android</h1>"
-                + "<p class=\"lead\">v1.0.10 &middot; Nodo P2P cifrado &middot; <a href=\"/blocks\" style=\"color:#60a5fa\">Explorar bloques</a> &middot; <a href=\"/blocks.json\" style=\"color:#60a5fa\">Descargar JSON</a></p>"
+                + "<p class=\"lead\">v1.0.11 &middot; Nodo P2P cifrado &middot; <a href=\"/blocks\" style=\"color:#60a5fa\">Explorar bloques</a> &middot; <a href=\"/blocks.json\" style=\"color:#60a5fa\">Descargar JSON</a></p>"
                 + "<div class=\"g\">"
                 + "<div class=\"c\"><div class=\"k\">Modo</div><div class=\"v\">" + esc(modeText) + "</div><div class=\"sub\">" + esc(mode.reason) + "</div></div>"
                 + "<div class=\"c\"><div class=\"k\">Peers</div><div class=\"v\">" + esc(String.valueOf(st.get("peerCount"))) + "</div><div class=\"sub\">Red P2P</div></div>"

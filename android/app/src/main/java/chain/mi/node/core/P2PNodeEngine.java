@@ -44,6 +44,11 @@ public final class P2PNodeEngine {
         }
     }
 
+    public static final String SITE_BUNDLE_TYPE = "mi-chain-site/1";
+    public static final String SITE_BUNDLE_FILENAME = "mi-chain-site.bundle.json";
+    public static final int MAX_SITE_BUNDLE_FILES = 200;
+    public static final int MAX_SITE_BUNDLE_RAW_BYTES = 5 * 1024 * 1024;
+
     public static final class ResolvedContent {
         public final String name;
         public final String contentHash;
@@ -53,9 +58,11 @@ public final class P2PNodeEngine {
         public final String fileName;
         public final byte[] data;
         public final boolean fallbackPrevious;
+        public final boolean isSiteBundle;
 
         ResolvedContent(String name, String contentHash, long blockIndex, boolean isPublic,
-                        String contentType, String fileName, byte[] data, boolean fallbackPrevious) {
+                        String contentType, String fileName, byte[] data, boolean fallbackPrevious,
+                        boolean isSiteBundle) {
             this.name = name;
             this.contentHash = contentHash;
             this.blockIndex = blockIndex;
@@ -64,6 +71,7 @@ public final class P2PNodeEngine {
             this.fileName = fileName;
             this.data = data;
             this.fallbackPrevious = fallbackPrevious;
+            this.isSiteBundle = isSiteBundle;
         }
     }
 
@@ -200,7 +208,15 @@ public final class P2PNodeEngine {
         if (!prevEffective.equals(next.effectiveMode)) {
             lastEvent = "Modo -> " + next.effectiveMode + " (" + next.reason + ")";
             if (running.get()) {
-                new Thread(this::syncAllPeers, "mi-chain-mode-sync").start();
+                new Thread(() -> {
+                    // Announce updated full/light mode to peers so cooperative rewards include active miners!
+                    for (PeerConn p : peers.values()) {
+                        if (p.handshaked && p.client.isOpen()) {
+                            send(p, "HELLO", buildHandshakePayload());
+                        }
+                    }
+                    syncAllPeers();
+                }, "mi-chain-mode-sync").start();
             }
         }
         notifyListener();
@@ -296,7 +312,7 @@ public final class P2PNodeEngine {
                 }
                 miningState = "hashing";
                 notifyListener();
-                Map<String, Object> mined = chain.mineNextBlock(wallet.address, myStop);
+                Map<String, Object> mined = chain.mineNextBlock(wallet.address, getActiveMinerAddresses(), myStop);
                 if (mined != null) {
                     blocksMinedCount++;
                     long idx = JsonCodec.getLong(mined, "index", 0L);
@@ -412,6 +428,24 @@ public final class P2PNodeEngine {
         } catch (Exception ignored) {
             return true;
         }
+    }
+
+    public List<String> getActiveMinerAddresses() {
+        List<String> out = new ArrayList<>();
+        out.add(wallet.address);
+        for (PeerConn p : peers.values()) {
+            if (!p.handshaked || !p.client.isOpen()) continue;
+            if ("light".equals(p.remoteMode)) continue;
+            if (p.publicKey == null || p.publicKey.isEmpty()) continue;
+            try {
+                String addr = CryptoUtil.deriveAddress(p.publicKey);
+                if (ChainCore.isValidAddress(addr) && !out.contains(addr)) {
+                    out.add(addr);
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        return out;
     }
 
     public Map<String, Object> getRotatingVpsStatus() {
@@ -1146,18 +1180,89 @@ public final class P2PNodeEngine {
     }
 
     public PublishResult publishDomain(String rawName, String title, String htmlOrText, boolean isPublic) {
+        if (htmlOrText == null || htmlOrText.trim().isEmpty()) {
+            throw new IllegalArgumentException("El contenido no puede estar vacio");
+        }
+        byte[] plainBytes = htmlOrText.getBytes(StandardCharsets.UTF_8);
+        if (plainBytes.length > 512 * 1024) {
+            throw new IllegalArgumentException("Archivo muy grande (max 512 KB en editor de texto; usa Carpeta para sitios de hasta 5 MB)");
+        }
+        String normPreview = rawName == null ? "" : rawName.trim().toLowerCase();
+        if (!normPreview.contains(".") && !normPreview.isEmpty()) normPreview = normPreview + ".chain";
+        String baseName = normPreview.endsWith(".chain") ? normPreview.substring(0, normPreview.length() - 6) : normPreview;
+        String safeFile = baseName.replaceAll("[^a-z0-9._-]", "_") + ".html";
+        return publishPayloadBytes(rawName, title, safeFile, plainBytes, isPublic, 1);
+    }
+
+    /**
+     * Packs an entire site folder (HTML, CSS, images, icons, JSON databases) into an
+     * encrypted AES-256-GCM mi-chain-site/1 bundle, chunks at 64 KB, signs REGISTER_NAME
+     * or UPDATE_NAME, and broadcasts manifest + chunks + tx for all full nodes to back up.
+     */
+    public PublishResult publishSiteFolder(String rawName, String title, Map<String, byte[]> filesMap, boolean isPublic) {
+        if (filesMap == null || filesMap.isEmpty()) {
+            throw new IllegalArgumentException("La carpeta seleccionada esta vacia");
+        }
+        Map<String, Object> filesObj = JsonCodec.obj();
+        List<String> keys = new ArrayList<>(filesMap.keySet());
+        Collections.sort(keys);
+        int count = 0;
+        long totalBytes = 0L;
+        for (String rawKey : keys) {
+            String rel = normalizeSiteRelPath(rawKey);
+            if (rel == null) continue;
+            byte[] data = filesMap.get(rawKey);
+            if (data == null) continue;
+            if (count >= MAX_SITE_BUNDLE_FILES) {
+                throw new IllegalArgumentException("Maximo " + MAX_SITE_BUNDLE_FILES + " archivos por carpeta");
+            }
+            totalBytes += data.length;
+            if (totalBytes > MAX_SITE_BUNDLE_RAW_BYTES) {
+                throw new IllegalArgumentException("La carpeta supera el limite de 5 MB en movil");
+            }
+            String baseName = rel.contains("/") ? rel.substring(rel.lastIndexOf('/') + 1) : rel;
+            Map<String, Object> entry = JsonCodec.obj();
+            entry.put("contentType", guessContentType(baseName, data));
+            entry.put("size", (long) data.length);
+            entry.put("sha256", CryptoUtil.sha256Hex(data));
+            entry.put("encoding", "base64");
+            entry.put("data", Base64.getEncoder().encodeToString(data));
+            filesObj.put(rel, entry);
+            count++;
+        }
+        if (count == 0) {
+            throw new IllegalArgumentException("No se encontraron archivos validos en la carpeta");
+        }
+        String entryFile = "index.html";
+        if (!filesObj.containsKey(entryFile)) {
+            for (String k : filesObj.keySet()) {
+                String low = k.toLowerCase();
+                if (low.endsWith(".html") || low.endsWith(".htm")) {
+                    entryFile = k;
+                    break;
+                }
+            }
+            if (!filesObj.containsKey(entryFile)) {
+                entryFile = filesObj.keySet().iterator().next();
+            }
+        }
+        Map<String, Object> bundle = JsonCodec.obj();
+        bundle.put("type", SITE_BUNDLE_TYPE);
+        bundle.put("entry", entryFile);
+        bundle.put("fileCount", (long) count);
+        bundle.put("totalBytes", totalBytes);
+        bundle.put("files", filesObj);
+        byte[] bundleBytes = JsonCodec.stringify(bundle).getBytes(StandardCharsets.UTF_8);
+        return publishPayloadBytes(rawName, title, SITE_BUNDLE_FILENAME, bundleBytes, isPublic, count);
+    }
+
+    private PublishResult publishPayloadBytes(String rawName, String title, String safeFile,
+                                              byte[] plainBytes, boolean isPublic, int siteFileCount) {
         if (rawName == null) throw new IllegalArgumentException("Escribe un nombre .chain");
         String norm = rawName.trim().toLowerCase();
         if (!norm.contains(".")) norm = norm + ".chain";
         if (!ChainCore.isValidVirtualName(norm)) {
             throw new IllegalArgumentException("Nombre .chain invalido: " + norm);
-        }
-        if (htmlOrText == null || htmlOrText.trim().isEmpty()) {
-            throw new IllegalArgumentException("El contenido no puede estar vacio");
-        }
-        byte[] sizeProbe = htmlOrText.getBytes(StandardCharsets.UTF_8);
-        if (sizeProbe.length > 512 * 1024) {
-            throw new IllegalArgumentException("Archivo muy grande (max 512 KB en movil)");
         }
 
         // Check existing ownership on confirmed state
@@ -1171,7 +1276,6 @@ public final class P2PNodeEngine {
             txType = "UPDATE_NAME";
         }
 
-        byte[] plainBytes = htmlOrText.getBytes(StandardCharsets.UTF_8);
         String originalHash = CryptoUtil.sha256Hex(plainBytes);
         String keyHex = CryptoUtil.randomHex(32);
         CryptoUtil.AesGcmResult enc = CryptoUtil.encryptAesGcm(plainBytes, keyHex);
@@ -1194,8 +1298,6 @@ public final class P2PNodeEngine {
             chunkBuffers.add(part);
         }
 
-        String baseName = norm.endsWith(".chain") ? norm.substring(0, norm.length() - 6) : norm;
-        String safeFile = baseName.replaceAll("[^a-z0-9._-]", "_") + ".html";
         Map<String, Object> manifest = JsonCodec.obj();
         manifest.put("version", 1L);
         manifest.put("fileName", safeFile);
@@ -1216,6 +1318,10 @@ public final class P2PNodeEngine {
         txData.put("originalSize", (long) plainBytes.length);
         txData.put("encryptedSize", (long) enc.ciphertext.length);
         txData.put("chunkCount", (long) chunkEntries.size());
+        if (siteFileCount > 1 || SITE_BUNDLE_FILENAME.equals(safeFile)) {
+            txData.put("isSiteBundle", true);
+            txData.put("siteFileCount", (long) siteFileCount);
+        }
         if (title != null && !title.trim().isEmpty()) {
             String cleanTitle = title.trim();
             if (cleanTitle.length() > 80) cleanTitle = cleanTitle.substring(0, 80);
@@ -1235,13 +1341,12 @@ public final class P2PNodeEngine {
             throw new IllegalStateException("Saldo insuficiente (tienes " + bal + " tokens, gas=" + fee + "). Mina 1 bloque o recibe tokens de tu PC.");
         }
 
-        // Persist locally first
-        boolean persist = modeStatus.fullStorageAllowed;
-        chain.putManifest(contentHash, manifest, persist);
+        // Persist locally first (always keep our own published manifest/chunks on disk if possible)
+        chain.putManifest(contentHash, manifest, true);
         for (int i = 0; i < chunkBuffers.size(); i++) {
             @SuppressWarnings("unchecked")
             Map<String, Object> ce = (Map<String, Object>) chunkEntries.get(i);
-            chain.putChunk(JsonCodec.getString(ce, "hash", ""), chunkBuffers.get(i), persist);
+            chain.putChunk(JsonCodec.getString(ce, "hash", ""), chunkBuffers.get(i), true);
         }
         chain.queueTx(tx);
 
@@ -1277,11 +1382,28 @@ public final class P2PNodeEngine {
         txMsg.put("hops", txHops);
         broadcast("NEW_TX", txMsg);
 
-        lastEvent = txType + " enviado: " + norm + " (en cola para proximo bloque)";
+        lastEvent = txType + " enviado: " + norm + " (" + siteFileCount + " archivo(s), en cola)";
         notifyPersist();
         notifyListener();
         return new PublishResult(norm, txType, JsonCodec.getString(tx, "id", ""),
                 contentHash, keyHex, fee, peerCount);
+    }
+
+    public static String normalizeSiteRelPath(String rawRel) {
+        if (rawRel == null) return null;
+        String cleaned = rawRel.replace('\\', '/').trim();
+        while (cleaned.startsWith("/")) cleaned = cleaned.substring(1);
+        while (cleaned.endsWith("/")) cleaned = cleaned.substring(0, cleaned.length() - 1);
+        if (cleaned.isEmpty() || cleaned.length() > 240 || cleaned.indexOf('\0') >= 0) return null;
+        String[] segs = cleaned.split("/");
+        for (String seg : segs) {
+            if (seg.isEmpty() || ".".equals(seg) || "..".equals(seg)) return null;
+            for (int i = 0; i < seg.length(); i++) {
+                char c = seg.charAt(i);
+                if (c < 0x20 || c == 0x7f || "<>:\"|?*".indexOf(c) >= 0) return null;
+            }
+        }
+        return String.join("/", segs);
     }
 
     public List<Map<String, Object>> getBlocksPage(int offsetFromTop, int pageSize) {
@@ -1295,17 +1417,21 @@ public final class P2PNodeEngine {
     }
 
     public ResolvedContent fetchDomainContent(String rawName, String optionalKeyHex) {
+        return fetchDomainAsset(rawName, "", optionalKeyHex);
+    }
+
+    public ResolvedContent fetchDomainAsset(String rawName, String subPath, String optionalKeyHex) {
         Map<String, Object> rec = resolveNameRecord(rawName);
         if (rec == null) return null;
 
         try {
-            return fetchRecordContent(rawName, rec, optionalKeyHex, false);
+            return fetchRecordContent(rawName, rec, subPath, optionalKeyHex, false);
         } catch (IllegalStateException primaryErr) {
             // If the newest contentHash isn't replicated on any reachable peer yet, fall back to last verified version.
             Map<String, Object> prev = chain.resolvePreviousName(rawName);
             if (prev != null) {
                 try {
-                    return fetchRecordContent(rawName, prev, optionalKeyHex, true);
+                    return fetchRecordContent(rawName, prev, subPath, optionalKeyHex, true);
                 } catch (Exception ignored) {
                 }
             }
@@ -1314,7 +1440,7 @@ public final class P2PNodeEngine {
     }
 
     private ResolvedContent fetchRecordContent(String rawName, Map<String, Object> rec,
-                                               String optionalKeyHex, boolean fallbackPrevious) {
+                                               String subPath, String optionalKeyHex, boolean fallbackPrevious) {
         boolean isPublic = JsonCodec.getBoolean(rec, "isPublic", false);
         String keyHex = optionalKeyHex;
         if (keyHex == null || keyHex.isEmpty()) {
@@ -1362,6 +1488,56 @@ public final class P2PNodeEngine {
         }
 
         String fileName = JsonCodec.getString(manifest, "fileName", "index.html");
+        boolean candidateBundle = SITE_BUNDLE_FILENAME.equals(fileName)
+                || (plaintext.length > 20 && plaintext[0] == '{');
+        if (candidateBundle) {
+            try {
+                Map<String, Object> parsed = JsonCodec.parseObject(new String(plaintext, StandardCharsets.UTF_8));
+                if (SITE_BUNDLE_TYPE.equals(JsonCodec.getString(parsed, "type", ""))) {
+                    Map<String, Object> files = JsonCodec.getMap(parsed, "files");
+                    if (files != null) {
+                        String cleanSub = normalizeSiteRelPath(subPath);
+                        String entry = JsonCodec.getString(parsed, "entry", "index.html");
+                        if (!files.containsKey(entry) && !files.isEmpty()) {
+                            entry = files.keySet().iterator().next();
+                        }
+                        String targetKey = cleanSub != null ? cleanSub : entry;
+                        if (!files.containsKey(targetKey) && cleanSub != null && files.containsKey(cleanSub + "/index.html")) {
+                            targetKey = cleanSub + "/index.html";
+                        }
+                        Map<String, Object> asset = JsonCodec.getMap(files, targetKey);
+                        if (asset == null) {
+                            return null;
+                        }
+                        String b64 = JsonCodec.getString(asset, "data", null);
+                        if (b64 == null) return null;
+                        byte[] assetBytes = Base64.getDecoder().decode(b64);
+                        String expectedAssetSha = JsonCodec.getString(asset, "sha256", null);
+                        if (expectedAssetSha != null && CryptoUtil.isHash64(expectedAssetSha)
+                                && !CryptoUtil.sha256Hex(assetBytes).equals(expectedAssetSha)) {
+                            throw new IllegalStateException("BUNDLE_ASSET_HASH_MISMATCH");
+                        }
+                        String baseName = targetKey.contains("/") ? targetKey.substring(targetKey.lastIndexOf('/') + 1) : targetKey;
+                        String ct = JsonCodec.getString(asset, "contentType", guessContentType(baseName, assetBytes));
+                        return new ResolvedContent(
+                                JsonCodec.getString(rec, "name", rawName),
+                                contentHash,
+                                JsonCodec.getLong(rec, "blockIndex", 0L),
+                                isPublic,
+                                ct,
+                                baseName,
+                                assetBytes,
+                                fallbackPrevious,
+                                true
+                        );
+                    }
+                }
+            } catch (IllegalStateException ise) {
+                throw ise;
+            } catch (Exception ignored) {
+            }
+        }
+
         String contentType = guessContentType(fileName, plaintext);
         return new ResolvedContent(
                 JsonCodec.getString(rec, "name", rawName),
@@ -1371,7 +1547,8 @@ public final class P2PNodeEngine {
                 contentType,
                 fileName,
                 plaintext,
-                fallbackPrevious
+                fallbackPrevious,
+                false
         );
     }
 
@@ -1619,14 +1796,20 @@ public final class P2PNodeEngine {
         String lower = fileName.toLowerCase();
         if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html; charset=utf-8";
         if (lower.endsWith(".json")) return "application/json; charset=utf-8";
-        if (lower.endsWith(".txt") || lower.endsWith(".md")) return "text/plain; charset=utf-8";
+        if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".csv")) return "text/plain; charset=utf-8";
         if (lower.endsWith(".css")) return "text/css; charset=utf-8";
         if (lower.endsWith(".svg")) return "image/svg+xml";
         if (lower.endsWith(".png")) return "image/png";
         if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".ico")) return "image/x-icon";
+        if (lower.endsWith(".woff2")) return "font/woff2";
+        if (lower.endsWith(".woff")) return "font/woff";
+        if (lower.endsWith(".ttf")) return "font/ttf";
         String head = new String(data, 0, Math.min(data.length, 64), StandardCharsets.UTF_8).trim().toLowerCase();
         if (head.startsWith("<!doctype html") || head.startsWith("<html")) return "text/html; charset=utf-8";
-        return "text/plain; charset=utf-8";
+        return "application/octet-stream";
     }
 
     private void notifyListener() {

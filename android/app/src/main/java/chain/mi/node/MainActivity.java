@@ -8,6 +8,8 @@ import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -17,6 +19,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.DocumentsContract;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -26,6 +29,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
@@ -47,25 +51,28 @@ import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
 /**
- * Mi-Chain Android v1.0.9 — modern, paginated 4-tab obsidian console:
- * 1. Inicio: compact status hero, 2x2 metrics, crash-free segmented mode switch, VPN toggle.
- * 2. Enlaces: pending queue banner, searchable/paginated .chain list, file picker + local site path.
- * 3. Bloques: pending queue banner, browser explorer & JSON download, paginated block explorer.
- * 4. Wallet: balance + Entró/Salió/Gas summary, ECDSA TRANSFER sender, 4-column bank ledger.
+ * Mi-Chain Android v1.0.11 — modern, paginated 4-tab obsidian console:
+ * 1. Inicio: brand emblem, status hero, 2x2 metrics, async segmented mode switch, VPN toggle.
+ * 2. Enlaces: separated "Mis enlaces" vs "Red .chain", multi-file folder linking & 1-tap sync.
+ * 3. Bloques: cooperative active-miner payouts, pending queue, browser explorer & JSON download.
+ * 4. Wallet: branded Level-H QR modal, balance summary, ECDSA TRANSFER, 4-column bank ledger.
  */
 public final class MainActivity extends Activity {
     private static final int REQ_VPN = 101;
     private static final int REQ_NOTIF = 102;
     private static final int REQ_PICK_FILE = 103;
+    private static final int REQ_PICK_FOLDER = 104;
     private static final int DOMAINS_PER_PAGE = 8;
     private static final int BLOCKS_PER_PAGE = 10;
     private static final int LEDGER_PER_PAGE = 8;
-    private static final int MAX_SITE_BYTES = 512 * 1024;
+    private static final int MAX_SITE_FILE_BYTES = 512 * 1024;
+    private static final String PREF_FOLDER_PREFIX = "site_folder_uri_";
 
     // Minimalist obsidian palette
     private static final int BG = Color.parseColor("#090C10");
@@ -76,6 +83,7 @@ public final class MainActivity extends Activity {
     private static final int MUTED = Color.parseColor("#7D889B");
     private static final int ACCENT = Color.parseColor("#3B82F6");
     private static final int GREEN = Color.parseColor("#22C55E");
+    private static final int CYAN = Color.parseColor("#38BDF8");
     private static final int AMBER = Color.parseColor("#F59E0B");
     private static final int RED = Color.parseColor("#F87171");
     private static final int DANGER = Color.parseColor("#DC2626");
@@ -109,8 +117,11 @@ public final class MainActivity extends Activity {
     private final TextView[] segBtns = new TextView[3];
     private String selectedMode = HybridModePolicy.MODE_AUTO;
 
-    // Enlaces widgets & pagination state
+    // Enlaces widgets & split-view state (0 = Mis enlaces, 1 = Red .chain)
     private EditText domainSearch;
+    private TextView domainTabMine;
+    private TextView domainTabNetwork;
+    private int domainSubTab = 0;
     private LinearLayout domainPendingBanner;
     private TextView domainPendingText;
     private LinearLayout domainListContainer;
@@ -122,10 +133,12 @@ public final class MainActivity extends Activity {
     private String expandedDomain = null;
     private String lastDomainRenderSig = "";
 
-    // Active publish dialog fields (for file picker result)
+    // Active publish dialog fields (file & folder picker callbacks)
     private EditText activePublishBodyInput = null;
     private TextView activePublishPathLabel = null;
     private EditText activePublishNameInput = null;
+    private Map<String, byte[]> activePublishFolderFiles = null;
+    private Uri activePublishFolderUri = null;
 
     // Bloques widgets & pagination state
     private TextView blocksMeta;
@@ -194,8 +207,17 @@ public final class MainActivity extends Activity {
             launchService(MiChainVpnService.ACTION_START);
             return;
         }
-        if (requestCode == REQ_PICK_FILE && resultCode == RESULT_OK && data != null && data.getData() != null) {
+        if (resultCode != RESULT_OK || data == null || data.getData() == null) return;
+        if (requestCode == REQ_PICK_FILE) {
             loadPickedFileIntoEditor(data.getData());
+        } else if (requestCode == REQ_PICK_FOLDER) {
+            Uri treeUri = data.getData();
+            try {
+                getContentResolver().takePersistableUriPermission(
+                        treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Exception ignored) {
+            }
+            loadPickedFolderIntoDialog(treeUri);
         }
     }
 
@@ -210,28 +232,126 @@ public final class MainActivity extends Activity {
                 toast("No se pudo abrir el archivo.");
                 return;
             }
-            ByteArrayOutputStream out = new ByteArrayOutputStream();
-            byte[] buf = new byte[4096];
-            int total = 0;
-            int n;
-            while ((n = in.read(buf)) >= 0) {
-                total += n;
-                if (total > MAX_SITE_BYTES) {
-                    showErrorDialog("Archivo muy grande", "El limite en movil es 512 KB.");
-                    return;
-                }
-                out.write(buf, 0, n);
-            }
-            String content = new String(out.toByteArray(), StandardCharsets.UTF_8);
+            byte[] bytes = readAllBounded(in, MAX_SITE_FILE_BYTES);
+            String content = new String(bytes, StandardCharsets.UTF_8);
+            activePublishFolderFiles = null;
+            activePublishFolderUri = null;
             target.setText(content);
-            if (activePublishPathLabel != null && activePublishNameInput != null) {
-                File f = getDomainSiteFile(activePublishNameInput.getText().toString());
-                activePublishPathLabel.setText("Cargado (" + out.size() + " bytes) · copia: " + f.getPath());
+            if (activePublishPathLabel != null) {
+                activePublishPathLabel.setText("Archivo cargado (" + bytes.length + " bytes)");
+                activePublishPathLabel.setTextColor(CYAN);
             }
-            toast("Archivo cargado (" + out.size() + " bytes)");
+            toast("Archivo cargado (" + bytes.length + " bytes)");
         } catch (Exception e) {
             showErrorDialog("Error al leer archivo", e.getMessage() != null ? e.getMessage() : "No se pudo leer.");
         }
+    }
+
+    private void loadPickedFolderIntoDialog(Uri treeUri) {
+        if (activePublishPathLabel != null) {
+            activePublishPathLabel.setText("Leyendo carpeta seleccionada...");
+            activePublishPathLabel.setTextColor(AMBER);
+        }
+        new Thread(() -> {
+            try {
+                Map<String, byte[]> files = readDocumentTreeFiles(treeUri);
+                long total = 0L;
+                for (byte[] b : files.values()) total += b.length;
+                final long finalTotal = total;
+                runOnUiThread(() -> {
+                    activePublishFolderFiles = files;
+                    activePublishFolderUri = treeUri;
+                    if (activePublishPathLabel != null) {
+                        activePublishPathLabel.setText("Carpeta lista: " + files.size() + " archivo(s) · "
+                                + formatBytes(finalTotal) + " (respaldada cifrada en toda la red)");
+                        activePublishPathLabel.setTextColor(GREEN);
+                    }
+                    if (activePublishBodyInput != null) {
+                        StringBuilder preview = new StringBuilder();
+                        preview.append("[MODO CARPETA: ").append(files.size()).append(" archivos]\n");
+                        int shown = 0;
+                        for (Map.Entry<String, byte[]> e : files.entrySet()) {
+                            preview.append(" - ").append(e.getKey())
+                                    .append(" (").append(formatBytes(e.getValue().length)).append(")\n");
+                            if (++shown >= 12) {
+                                if (files.size() > shown) {
+                                    preview.append(" ... y ").append(files.size() - shown).append(" mas\n");
+                                }
+                                break;
+                            }
+                        }
+                        activePublishBodyInput.setText(preview.toString());
+                    }
+                    toast("Carpeta vinculada: " + files.size() + " archivos");
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> showErrorDialog("Error al leer carpeta",
+                        e.getMessage() != null ? e.getMessage() : "No se pudo leer la carpeta."));
+            }
+        }, "mi-chain-read-folder").start();
+    }
+
+    private Map<String, byte[]> readDocumentTreeFiles(Uri treeUri) throws Exception {
+        Map<String, byte[]> result = new LinkedHashMap<>();
+        long[] totalBytes = new long[]{0L};
+        String rootDocId = DocumentsContract.getTreeDocumentId(treeUri);
+        walkDocumentTree(treeUri, rootDocId, "", result, totalBytes);
+        if (result.isEmpty()) {
+            throw new IllegalArgumentException("La carpeta seleccionada no contiene archivos validos.");
+        }
+        return result;
+    }
+
+    private void walkDocumentTree(Uri treeUri, String parentDocId, String relPrefix,
+                                  Map<String, byte[]> out, long[] totalBytes) throws Exception {
+        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] cols = new String[]{
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (Cursor c = getContentResolver().query(childrenUri, cols, null, null, null)) {
+            if (c == null) return;
+            while (c.moveToNext()) {
+                String docId = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                if (name == null || name.isEmpty() || name.startsWith(".")) continue;
+                String rel = relPrefix.isEmpty() ? name : (relPrefix + "/" + name);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    walkDocumentTree(treeUri, docId, rel, out, totalBytes);
+                } else {
+                    String norm = P2PNodeEngine.normalizeSiteRelPath(rel);
+                    if (norm == null) continue;
+                    if (out.size() >= P2PNodeEngine.MAX_SITE_BUNDLE_FILES) {
+                        throw new IllegalArgumentException("Maximo " + P2PNodeEngine.MAX_SITE_BUNDLE_FILES + " archivos por carpeta.");
+                    }
+                    Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                    try (InputStream in = getContentResolver().openInputStream(docUri)) {
+                        if (in == null) continue;
+                        int remaining = (int) Math.max(0L, P2PNodeEngine.MAX_SITE_BUNDLE_RAW_BYTES - totalBytes[0]);
+                        byte[] bytes = readAllBounded(in, remaining);
+                        totalBytes[0] += bytes.length;
+                        out.put(norm, bytes);
+                    }
+                }
+            }
+        }
+    }
+
+    private static byte[] readAllBounded(InputStream in, int maxBytes) throws Exception {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = in.read(buf)) >= 0) {
+            total += n;
+            if (total > maxBytes) {
+                throw new IllegalArgumentException("Supera el limite de tamano (" + formatBytes(maxBytes) + ").");
+            }
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
     }
 
     private void buildShell() {
@@ -239,23 +359,29 @@ public final class MainActivity extends Activity {
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(BG);
 
-        // Compact single-line top bar
+        // Compact single-line top bar with custom Mi-Chain Planet+Pickaxe+Bandwidth brand emblem
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setPadding(dp(18), dp(22), dp(18), dp(12));
+        header.setPadding(dp(16), dp(20), dp(16), dp(12));
+
+        ImageView logoImg = new ImageView(this);
+        logoImg.setImageBitmap(BrandLogoRenderer.renderLogoBitmap(dp(30)));
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(30), dp(30));
+        logoLp.rightMargin = dp(10);
+        header.addView(logoImg, logoLp);
+
+        TextView brand = text("Mi-Chain", 18, INK, true);
+        header.addView(brand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         statusDot = new View(this);
         GradientDrawable dotBg = new GradientDrawable();
         dotBg.setShape(GradientDrawable.OVAL);
         dotBg.setColor(MUTED);
         statusDot.setBackground(dotBg);
-        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(9), dp(9));
-        dotLp.rightMargin = dp(10);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(8), dp(8));
+        dotLp.rightMargin = dp(8);
         header.addView(statusDot, dotLp);
-
-        TextView brand = text("Mi-Chain", 19, INK, true);
-        header.addView(brand, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         modePill = text("OFF", 11, MUTED, true);
         modePill.setPadding(dp(10), dp(4), dp(10), dp(4));
@@ -335,7 +461,7 @@ public final class MainActivity extends Activity {
 
         heroBalance = text("0.0 tokens", 28, INK, true);
         hero.addView(heroBalance, marginTop(8));
-        heroHeight = text("Bloque #0 · 2 tokens / 20 min", 12, MUTED, false);
+        heroHeight = text("Bloque #0 · 2 tokens repartidos entre mineros activos", 12, MUTED, false);
         hero.addView(heroHeight, marginTop(2));
 
         powerBtn = actionBtn("Conectar red + VPN", ACCENT, INK);
@@ -355,7 +481,7 @@ public final class MainActivity extends Activity {
         LinearLayout r2 = row();
         LinearLayout cMine = metricCard("Mineria");
         metricMining = (TextView) cMine.getChildAt(1);
-        metricMiningSub = text("20 min por bloque", 11, MUTED, false);
+        metricMiningSub = text("Pago cooperativo / 20m", 11, MUTED, false);
         cMine.addView(metricMiningSub);
         LinearLayout cVps = metricCard("Rol VPS");
         metricVps = (TextView) cVps.getChildAt(1);
@@ -429,6 +555,35 @@ public final class MainActivity extends Activity {
         topRow.addView(pubBtn, pubLp);
         page.addView(topRow);
 
+        // Clean 2-way separation: Mis enlaces vs Red .chain
+        LinearLayout subSeg = new LinearLayout(this);
+        subSeg.setOrientation(LinearLayout.HORIZONTAL);
+        subSeg.setPadding(dp(3), dp(3), dp(3), dp(3));
+        subSeg.setBackground(pill(SURFACE, BORDER, 10));
+        domainTabMine = text("Mis enlaces (0)", 12, INK, true);
+        domainTabMine.setGravity(Gravity.CENTER);
+        domainTabMine.setPadding(dp(8), dp(8), dp(8), dp(8));
+        domainTabMine.setOnClickListener(v -> {
+            domainSubTab = 0;
+            domainPage = 0;
+            expandedDomain = null;
+            lastDomainRenderSig = "";
+            renderDomains();
+        });
+        domainTabNetwork = text("Red .chain (0)", 12, MUTED, true);
+        domainTabNetwork.setGravity(Gravity.CENTER);
+        domainTabNetwork.setPadding(dp(8), dp(8), dp(8), dp(8));
+        domainTabNetwork.setOnClickListener(v -> {
+            domainSubTab = 1;
+            domainPage = 0;
+            expandedDomain = null;
+            lastDomainRenderSig = "";
+            renderDomains();
+        });
+        subSeg.addView(domainTabMine, wLp(1f));
+        subSeg.addView(domainTabNetwork, wLp(1f));
+        page.addView(subSeg, marginTop(8));
+
         domainPendingBanner = new LinearLayout(this);
         domainPendingBanner.setOrientation(LinearLayout.VERTICAL);
         domainPendingBanner.setPadding(dp(12), dp(9), dp(12), dp(9));
@@ -474,7 +629,7 @@ public final class MainActivity extends Activity {
     private View buildBlocksTab() {
         LinearLayout page = pageCol();
 
-        blocksMeta = text("Bloques · 20 min / 2 tokens", 13, MUTED, true);
+        blocksMeta = text("Bloques · 20 min / 2 tokens cooperativos", 13, MUTED, true);
         page.addView(blocksMeta);
 
         LinearLayout tools = row();
@@ -565,16 +720,24 @@ public final class MainActivity extends Activity {
         balCard.addView(summaryRow, marginTop(12));
 
         LinearLayout actRow = row();
-        TextView sendBtn = actionBtn("Enviar tokens", ACCENT, INK);
+        TextView sendBtn = actionBtn("Enviar", ACCENT, INK);
         sendBtn.setTextSize(13);
-        sendBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        sendBtn.setPadding(dp(8), dp(10), dp(8), dp(10));
         sendBtn.setOnClickListener(v -> showTransferDialog());
-        TextView copyBtn = actionBtn("Copiar wallet", SURFACE_ALT, INK);
+
+        TextView qrBtn = actionBtn("QR Wallet", SURFACE_ALT, INK);
+        qrBtn.setTextSize(13);
+        qrBtn.setPadding(dp(8), dp(10), dp(8), dp(10));
+        qrBtn.setOnClickListener(v -> showWalletQrDialog());
+
+        TextView copyBtn = actionBtn("Copiar", SURFACE_ALT, INK);
         copyBtn.setTextSize(13);
-        copyBtn.setPadding(dp(10), dp(10), dp(10), dp(10));
+        copyBtn.setPadding(dp(8), dp(10), dp(8), dp(10));
         copyBtn.setOnClickListener(v -> copyText("wallet", localWallet.address, "Wallet copiada"));
-        actRow.addView(sendBtn, halfLp(0, 4));
-        actRow.addView(copyBtn, halfLp(4, 0));
+
+        actRow.addView(sendBtn, thirdLp(0, 3));
+        actRow.addView(qrBtn, thirdLp(3, 3));
+        actRow.addView(copyBtn, thirdLp(3, 0));
         balCard.addView(actRow, marginTop(12));
         page.addView(balCard);
 
@@ -657,11 +820,42 @@ public final class MainActivity extends Activity {
 
         idCard.addView(text("Si Chrome no abre http://www.chain, desactiva 'DNS privado' en Ajustes -> Red de Android.",
                 11, MUTED, false), marginTop(8));
-        idCard.addView(text("Mi-Chain Android v1.0.10 · Solo TLS cifrado", 11, MUTED, false), marginTop(4));
+        idCard.addView(text("Mi-Chain Android v1.0.11 · Solo TLS cifrado", 11, MUTED, false), marginTop(4));
         page.addView(idCard, marginTop(12));
 
         sv.addView(page);
         return sv;
+    }
+
+    private void showWalletQrDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setGravity(Gravity.CENTER_HORIZONTAL);
+        box.setPadding(dp(20), dp(16), dp(20), dp(12));
+
+        Bitmap qrBmp = BrandLogoRenderer.renderWalletQrBitmap(localWallet.address, dp(250));
+        ImageView qrView = new ImageView(this);
+        qrView.setImageBitmap(qrBmp);
+        qrView.setPadding(dp(8), dp(8), dp(8), dp(8));
+        qrView.setBackground(pill(Color.WHITE, BORDER, 14));
+        box.addView(qrView, new LinearLayout.LayoutParams(dp(256), dp(256)));
+
+        TextView addrTv = text(localWallet.address, 11, INK, false);
+        addrTv.setTypeface(Typeface.MONOSPACE);
+        addrTv.setGravity(Gravity.CENTER);
+        box.addView(addrTv, marginTop(12));
+
+        TextView legend = text("↑ subida cifrada (verde) · ↓ bajada cifrada (cyan) · QR nivel H (30%)", 10, MUTED, false);
+        legend.setGravity(Gravity.CENTER);
+        box.addView(legend, marginTop(6));
+
+        darkDialog()
+                .setTitle("QR de tu Wallet")
+                .setView(box)
+                .setPositiveButton("Copiar direccion", (d, w) ->
+                        copyText("wallet", localWallet.address, "Wallet copiada"))
+                .setNegativeButton("Cerrar", null)
+                .show();
     }
 
     private void showTransferDialog() {
@@ -688,7 +882,7 @@ public final class MainActivity extends Activity {
         form.addView(noteIn, marginTop(4));
 
         double bal = eng.chain.getBalance(eng.wallet.address);
-        form.addView(text("Saldo confirmado: " + formatCoin(bal) + " tokens · Gas aprox: ~0.025",
+        form.addView(text("Saldo confirmado: " + formatCoin(bal) + " tokens · Gas aprox: ~0.04",
                 11, MUTED, false), marginTop(8));
 
         darkDialog()
@@ -737,13 +931,16 @@ public final class MainActivity extends Activity {
             return;
         }
 
+        activePublishFolderFiles = null;
+        activePublishFolderUri = null;
+
         ScrollView wrap = new ScrollView(this);
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         form.setPadding(dp(18), dp(10), dp(18), dp(10));
         wrap.addView(form);
 
-        EditText nameIn = styledInput("ej: movil.chain");
+        EditText nameIn = styledInput("ej: mi-tienda.chain");
         if (prefillName != null) nameIn.setText(prefillName);
         form.addView(text("Dominio .chain", 12, MUTED, true));
         form.addView(nameIn, marginTop(4));
@@ -752,61 +949,55 @@ public final class MainActivity extends Activity {
         form.addView(text("Titulo", 12, MUTED, true), marginTop(8));
         form.addView(titleIn, marginTop(4));
 
-        EditText bodyIn = styledInput("HTML o texto...");
-        bodyIn.setSingleLine(false);
-        bodyIn.setMinLines(5);
-        bodyIn.setGravity(Gravity.TOP | Gravity.START);
-        String existingLocal = prefillName != null ? readLocalSiteDraft(prefillName) : null;
-        bodyIn.setText(existingLocal != null ? existingLocal
-                : "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body style=\"background:#090c10;color:#f3f6fa;font-family:system-ui;padding:24px\"><h1>Hola desde mi movil</h1><p>Publicado y cifrado AES-256-GCM en Mi-Chain.</p></body></html>");
-
-        LinearLayout fileBtns = row();
-        TextView pickBtn = actionBtn("Elegir archivo", SURFACE_ALT, INK);
-        pickBtn.setTextSize(12);
-        pickBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
-        pickBtn.setOnClickListener(v -> {
+        LinearLayout pickRow = row();
+        TextView folderBtn = actionBtn("Elegir carpeta", ACCENT, INK);
+        folderBtn.setTextSize(12);
+        folderBtn.setPadding(dp(8), dp(9), dp(8), dp(9));
+        folderBtn.setOnClickListener(v -> {
+            Intent pickTree = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+            pickTree.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+            startActivityForResult(pickTree, REQ_PICK_FOLDER);
+        });
+        TextView fileBtn = actionBtn("Elegir archivo", SURFACE_ALT, INK);
+        fileBtn.setTextSize(12);
+        fileBtn.setPadding(dp(8), dp(9), dp(8), dp(9));
+        fileBtn.setOnClickListener(v -> {
             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             pick.addCategory(Intent.CATEGORY_OPENABLE);
             pick.setType("*/*");
             pick.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"text/html", "text/plain", "application/json", "text/css"});
             startActivityForResult(pick, REQ_PICK_FILE);
         });
-        TextView loadLocalBtn = actionBtn("Cargar ruta local", SURFACE_ALT, INK);
-        loadLocalBtn.setTextSize(12);
-        loadLocalBtn.setPadding(dp(10), dp(8), dp(10), dp(8));
-        fileBtns.addView(pickBtn, halfLp(0, 4));
-        fileBtns.addView(loadLocalBtn, halfLp(4, 0));
-        form.addView(fileBtns, marginTop(8));
+        pickRow.addView(folderBtn, halfLp(0, 4));
+        pickRow.addView(fileBtn, halfLp(4, 0));
+        form.addView(pickRow, marginTop(10));
 
-        File initialSiteFile = getDomainSiteFile(prefillName != null ? prefillName : "mi-web.chain");
-        TextView pathInfo = text("Ruta local: " + initialSiteFile.getPath(), 10, MUTED, false);
-        pathInfo.setTypeface(Typeface.MONOSPACE);
+        String existingFolderStr = prefillName != null ? getSavedFolderUriString(prefillName) : null;
+        TextView pathInfo = text(
+                existingFolderStr != null
+                        ? "Carpeta vinculada guardada (pulsa Elegir carpeta para cambiar o Sincronizar en la lista)"
+                        : "Puedes vincular una carpeta completa (HTML, CSS, PNG/SVG, JSON hasta 5 MB / 200 archivos).",
+                10, existingFolderStr != null ? GREEN : MUTED, false);
         form.addView(pathInfo, marginTop(6));
-        loadLocalBtn.setOnClickListener(v -> {
-            String raw = nameIn.getText().toString().trim();
-            File f = getDomainSiteFile(raw.isEmpty() ? "mi-web.chain" : raw);
-            String loaded = readLocalSiteDraft(raw.isEmpty() ? "mi-web.chain" : raw);
-            if (loaded == null) {
-                copyText("site-path", f.getPath(), "No existe index.html aun · ruta copiada");
-            } else {
-                bodyIn.setText(loaded);
-                pathInfo.setText("Cargado desde: " + f.getPath());
-                toast("Archivo local cargado");
-            }
-        });
 
-        form.addView(text("Contenido HTML o texto (max 512 KB)", 12, MUTED, true), marginTop(8));
+        EditText bodyIn = styledInput("HTML o texto...");
+        bodyIn.setSingleLine(false);
+        bodyIn.setMinLines(4);
+        bodyIn.setGravity(Gravity.TOP | Gravity.START);
+        String existingLocal = prefillName != null ? readLocalSiteDraft(prefillName) : null;
+        bodyIn.setText(existingLocal != null ? existingLocal
+                : "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"></head><body style=\"background:#090c10;color:#f3f6fa;font-family:system-ui;padding:24px\"><h1>Hola desde mi movil</h1><p>Publicado y cifrado AES-256-GCM en Mi-Chain.</p></body></html>");
+        form.addView(text("Vista previa / editor directo", 11, MUTED, true), marginTop(8));
         form.addView(bodyIn, marginTop(4));
 
         Switch pubSwitch = new Switch(this);
-        pubSwitch.setText("Publico (cualquiera puede descifrarlo y verlo)");
+        pubSwitch.setText("Publico (todos los nodos lo respaldan y pueden abrirlo)");
         pubSwitch.setTextColor(INK);
         pubSwitch.setChecked(true);
         form.addView(pubSwitch, marginTop(8));
 
         double bal = eng.chain.getBalance(eng.wallet.address);
-        form.addView(text("Saldo actual: " + formatCoin(bal)
-                + " tokens (gas aprox ~0.06). Queda en cola para el siguiente bloque.",
+        form.addView(text("Saldo actual: " + formatCoin(bal) + " tokens · Gas aprox ~0.06",
                 11, MUTED, false), marginTop(6));
 
         activePublishBodyInput = bodyIn;
@@ -814,28 +1005,40 @@ public final class MainActivity extends Activity {
         activePublishNameInput = nameIn;
 
         AlertDialog dlg = darkDialog()
-                .setTitle(prefillName != null ? "Subir / editar " + prefillName : "Publicar enlace .chain")
+                .setTitle(prefillName != null ? "Actualizar " + prefillName : "Publicar enlace / carpeta .chain")
                 .setView(wrap)
                 .setPositiveButton("Cifrar y enviar", (d, w) -> {
                     String n = nameIn.getText().toString().trim();
                     String t = titleIn.getText().toString().trim();
                     String b = bodyIn.getText().toString();
                     boolean pub = pubSwitch.isChecked();
+                    Map<String, byte[]> folderSnap = activePublishFolderFiles;
+                    Uri folderUriSnap = activePublishFolderUri;
                     new Thread(() -> {
                         try {
-                            P2PNodeEngine.PublishResult r = eng.publishDomain(n, t, b, pub);
-                            File saved = saveLocalSiteDraft(r.name, b);
+                            P2PNodeEngine.PublishResult r;
+                            if (folderSnap != null && !folderSnap.isEmpty()) {
+                                r = eng.publishSiteFolder(n, t, folderSnap, pub);
+                                if (folderUriSnap != null) saveFolderUriForDomain(r.name, folderUriSnap);
+                            } else {
+                                r = eng.publishDomain(n, t, b, pub);
+                                saveLocalSiteDraft(r.name, b);
+                            }
                             runOnUiThread(() -> {
+                                String extra = (folderSnap != null && !folderSnap.isEmpty())
+                                        ? ("\nCarpeta empaquetada: " + folderSnap.size() + " archivo(s) cifrados AES-256-GCM")
+                                        : "";
                                 String msg = r.txType + " enviado para " + r.name
+                                        + extra
                                         + "\nGas: " + formatCoin(r.fee)
                                         + "\nPeers notificados: " + r.peersNotified
-                                        + "\nCopia local: " + (saved != null ? saved.getPath() : "cache interno")
                                         + "\n\nEstado: EN COLA para el proximo bloque (20 min).";
                                 darkDialog()
                                         .setTitle("Enlace en cola")
                                         .setMessage(pub ? msg : msg + "\n\nClave privada de lectura:\n" + r.encryptionKeyHex)
                                         .setPositiveButton("OK", null)
                                         .show();
+                                domainSubTab = 0;
                                 lastDomainRenderSig = "";
                                 lastBlockRenderSig = "";
                                 lastLedgerRenderSig = "";
@@ -853,8 +1056,59 @@ public final class MainActivity extends Activity {
             activePublishBodyInput = null;
             activePublishPathLabel = null;
             activePublishNameInput = null;
+            activePublishFolderFiles = null;
+            activePublishFolderUri = null;
         });
         dlg.show();
+    }
+
+    private void syncLinkedFolderNow(String domainName) {
+        P2PNodeEngine eng = MiChainVpnService.activeEngine;
+        if (!MiChainVpnService.isRunning || eng == null) {
+            showErrorDialog("Nodo desconectado", "Conecta el nodo primero.");
+            return;
+        }
+        String uriStr = getSavedFolderUriString(domainName);
+        if (uriStr == null) {
+            showPublishDialog(domainName);
+            return;
+        }
+        toast("Cifrando y sincronizando carpeta...");
+        new Thread(() -> {
+            try {
+                Map<String, byte[]> files = readDocumentTreeFiles(Uri.parse(uriStr));
+                P2PNodeEngine.PublishResult r = eng.publishSiteFolder(domainName, "", files, true);
+                runOnUiThread(() -> {
+                    lastDomainRenderSig = "";
+                    lastBlockRenderSig = "";
+                    lastLedgerRenderSig = "";
+                    renderAll();
+                    darkDialog()
+                            .setTitle("Carpeta sincronizada")
+                            .setMessage(r.name + " actualizado con " + files.size() + " archivo(s).\nGas: "
+                                    + formatCoin(r.fee) + "\nPeers notificados: " + r.peersNotified
+                                    + "\n\nQueda en cola para el siguiente bloque.")
+                            .setPositiveButton("OK", null)
+                            .show();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> showErrorDialog("Error sincronizando carpeta",
+                        e.getMessage() != null ? e.getMessage() : "Vuelve a vincular la carpeta desde Editar."));
+            }
+        }, "mi-chain-folder-sync").start();
+    }
+
+    private void saveFolderUriForDomain(String domainName, Uri uri) {
+        if (domainName == null || uri == null) return;
+        getSharedPreferences(MiChainVpnService.PREFS_NAME, MODE_PRIVATE).edit()
+                .putString(PREF_FOLDER_PREFIX + domainName.trim().toLowerCase(Locale.US), uri.toString())
+                .apply();
+    }
+
+    private String getSavedFolderUriString(String domainName) {
+        if (domainName == null) return null;
+        return getSharedPreferences(MiChainVpnService.PREFS_NAME, MODE_PRIVATE)
+                .getString(PREF_FOLDER_PREFIX + domainName.trim().toLowerCase(Locale.US), null);
     }
 
     private File getDomainSiteFile(String rawName) {
@@ -866,7 +1120,7 @@ public final class MainActivity extends Activity {
         return new File(new File(new File(base, "sites"), safe), "index.html");
     }
 
-    private File saveLocalSiteDraft(String domainName, String content) {
+    private void saveLocalSiteDraft(String domainName, String content) {
         try {
             File target = getDomainSiteFile(domainName);
             File parent = target.getParentFile();
@@ -877,22 +1131,16 @@ public final class MainActivity extends Activity {
             try (FileOutputStream out = new FileOutputStream(target)) {
                 out.write(content.getBytes(StandardCharsets.UTF_8));
             }
-            return target;
         } catch (Exception ignored) {
-            return null;
         }
     }
 
     private String readLocalSiteDraft(String domainName) {
         try {
             File f = getDomainSiteFile(domainName);
-            if (!f.isFile() || f.length() > MAX_SITE_BYTES) return null;
+            if (!f.isFile() || f.length() > MAX_SITE_FILE_BYTES) return null;
             try (FileInputStream in = new FileInputStream(f)) {
-                ByteArrayOutputStream out = new ByteArrayOutputStream();
-                byte[] buf = new byte[4096];
-                int n;
-                while ((n = in.read(buf)) >= 0) out.write(buf, 0, n);
-                return new String(out.toByteArray(), StandardCharsets.UTF_8);
+                return new String(readAllBounded(in, MAX_SITE_FILE_BYTES), StandardCharsets.UTF_8);
             }
         } catch (Exception ignored) {
             return null;
@@ -946,7 +1194,6 @@ public final class MainActivity extends Activity {
                 .putString(MiChainVpnService.KEY_HYBRID_MODE, mode).apply();
         updateSegmentUi();
         if (MiChainVpnService.isRunning) {
-            // ACTION_SET_MODE runs off the UI thread and preserves discovered Wi-Fi peers.
             launchService(MiChainVpnService.ACTION_SET_MODE);
         }
     }
@@ -986,7 +1233,7 @@ public final class MainActivity extends Activity {
             metricPeers.setText("0");
             metricDomains.setText("0");
             metricMining.setText("Inactiva");
-            metricMiningSub.setText("20 min por bloque");
+            metricMiningSub.setText("Pago cooperativo / 20m");
             metricVps.setText("Inactivo");
             statusFootnote.setText("Solo TLS cifrado · Auto-descubrimiento Wi-Fi.");
             powerBtn.setText("Conectar red + VPN");
@@ -1061,8 +1308,10 @@ public final class MainActivity extends Activity {
 
     @SuppressWarnings("unchecked")
     private void renderDomains() {
-        List<Map<String, Object>> all = new ArrayList<>();
+        List<Map<String, Object>> mineList = new ArrayList<>();
+        List<Map<String, Object>> netList = new ArrayList<>();
         Map<String, Object> snap = MiChainVpnService.activeSnapshot;
+
         List<String> pendingNames = new ArrayList<>();
         if (snap != null && snap.get("pendingTransactions") instanceof List) {
             for (Object o : (List<Object>) snap.get("pendingTransactions")) {
@@ -1085,40 +1334,60 @@ public final class MainActivity extends Activity {
                 Map<String, Object> d = (Map<String, Object>) o;
                 String name = JsonCodec.getString(d, "name", "");
                 if (!domainFilter.isEmpty() && !name.toLowerCase(Locale.US).contains(domainFilter)) continue;
-                all.add(d);
+                if (JsonCodec.getBoolean(d, "isMine", false)) mineList.add(d);
+                else netList.add(d);
             }
         }
-        int totalPages = Math.max(1, (all.size() + DOMAINS_PER_PAGE - 1) / DOMAINS_PER_PAGE);
+
+        domainTabMine.setText("Mis enlaces (" + mineList.size() + ")");
+        domainTabNetwork.setText("Red .chain (" + netList.size() + ")");
+        domainTabMine.setBackground(pill(domainSubTab == 0 ? SURFACE_ALT : Color.TRANSPARENT,
+                domainSubTab == 0 ? BORDER : Color.TRANSPARENT, 8));
+        domainTabMine.setTextColor(domainSubTab == 0 ? INK : MUTED);
+        domainTabNetwork.setBackground(pill(domainSubTab == 1 ? SURFACE_ALT : Color.TRANSPARENT,
+                domainSubTab == 1 ? BORDER : Color.TRANSPARENT, 8));
+        domainTabNetwork.setTextColor(domainSubTab == 1 ? INK : MUTED);
+
+        List<Map<String, Object>> activeList = domainSubTab == 0 ? mineList : netList;
+        int totalPages = Math.max(1, (activeList.size() + DOMAINS_PER_PAGE - 1) / DOMAINS_PER_PAGE);
         if (domainPage >= totalPages) domainPage = totalPages - 1;
         int start = domainPage * DOMAINS_PER_PAGE;
-        int end = Math.min(all.size(), start + DOMAINS_PER_PAGE);
+        int end = Math.min(activeList.size(), start + DOMAINS_PER_PAGE);
 
-        String sig = domainPage + ":" + totalPages + ":" + domainFilter + ":" + expandedDomain
-                + ":" + all.size() + ":" + pendingNames.size() + ":" + (snap != null ? snap.get("chainHeight") : 0);
+        String sig = domainSubTab + ":" + domainPage + ":" + totalPages + ":" + domainFilter + ":" + expandedDomain
+                + ":" + mineList.size() + ":" + netList.size() + ":" + pendingNames.size()
+                + ":" + (snap != null ? snap.get("chainHeight") : 0);
         if (sig.equals(lastDomainRenderSig)) return;
         lastDomainRenderSig = sig;
 
-        domainPageInfo.setText((domainPage + 1) + " / " + totalPages + " (" + all.size() + ")");
+        domainPageInfo.setText((domainPage + 1) + " / " + totalPages + " (" + activeList.size() + ")");
         domainPrevBtn.setTextColor(domainPage > 0 ? INK : BORDER);
         domainNextBtn.setTextColor(domainPage + 1 < totalPages ? INK : BORDER);
 
         domainListContainer.removeAllViews();
-        if (all.isEmpty()) {
+        if (activeList.isEmpty()) {
             LinearLayout empty = card(dp(18));
-            empty.addView(text("Sin enlaces .chain todavia", 14, INK, true));
-            empty.addView(text("Sincroniza con tu PC o pulsa + Publicar para crear y subir archivos cifrados desde el movil.",
-                    12, MUTED, false), marginTop(4));
+            if (domainSubTab == 0) {
+                empty.addView(text("Aun no tienes enlaces creados aqui", 14, INK, true));
+                empty.addView(text("Pulsa + Publicar para crear un dominio .chain o vincular una carpeta (HTML, imagenes, JSON) respaldada en toda la red.",
+                        12, MUTED, false), marginTop(4));
+            } else {
+                empty.addView(text("Sin enlaces de otros nodos todavia", 14, INK, true));
+                empty.addView(text("Cuando sincronices con tu PC u otros nodos activos apareceran aqui.",
+                        12, MUTED, false), marginTop(4));
+            }
             domainListContainer.addView(empty);
             return;
         }
 
         for (int i = start; i < end; i++) {
-            Map<String, Object> d = all.get(i);
+            Map<String, Object> d = activeList.get(i);
             String name = JsonCodec.getString(d, "name", "");
             long blk = JsonCodec.getLong(d, "blockIndex", 0L);
             String hash = JsonCodec.getString(d, "contentHash", "");
             String hShort = hash.length() > 14 ? hash.substring(0, 14) + "…" : hash;
             boolean isMine = JsonCodec.getBoolean(d, "isMine", false);
+            boolean hasFolder = getSavedFolderUriString(name) != null;
             boolean expanded = name.equals(expandedDomain);
 
             LinearLayout rowCard = card(dp(12));
@@ -1126,7 +1395,8 @@ public final class MainActivity extends Activity {
             head.setGravity(Gravity.CENTER_VERTICAL);
             head.addView(text(name, 15, INK, true),
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            head.addView(text("#" + blk + (isMine ? " · tuyo" : "") + (expanded ? "  ▴" : "  ▾"), 12, MUTED, true));
+            String tag = "#" + blk + (hasFolder ? " · carpeta" : "") + (expanded ? "  ▴" : "  ▾");
+            head.addView(text(tag, 12, hasFolder ? GREEN : MUTED, true));
             head.setOnClickListener(v -> {
                 expandedDomain = expanded ? null : name;
                 lastDomainRenderSig = "";
@@ -1135,9 +1405,9 @@ public final class MainActivity extends Activity {
             rowCard.addView(head);
 
             if (expanded) {
-                File siteFile = getDomainSiteFile(name);
                 TextView meta = text("http://" + name + "/  ·  " + hShort
-                        + (isMine ? ("\nArchivos: " + siteFile.getPath()) : ""), 11, MUTED, false);
+                        + (hasFolder ? "\nCarpeta vinculada: sincroniza en 1 toque cuando cambies archivos." : ""),
+                        11, MUTED, false);
                 meta.setTypeface(Typeface.MONOSPACE);
                 rowCard.addView(meta, marginTop(8));
 
@@ -1150,26 +1420,20 @@ public final class MainActivity extends Activity {
                 btns.addView(openBtn, thirdLp(0, 3));
 
                 if (isMine) {
-                    TextView editBtn = actionBtn("Subir / editar", SURFACE_ALT, INK);
+                    TextView syncBtn = actionBtn(hasFolder ? "Sincronizar" : "Vincular carpeta", SURFACE_ALT, hasFolder ? GREEN : INK);
+                    syncBtn.setPadding(dp(8), dp(8), dp(8), dp(8));
+                    syncBtn.setTextSize(12);
+                    syncBtn.setOnClickListener(v -> syncLinkedFolderNow(name));
+                    btns.addView(syncBtn, thirdLp(3, 3));
+
+                    TextView editBtn = actionBtn("Editar", SURFACE_ALT, INK);
                     editBtn.setPadding(dp(8), dp(8), dp(8), dp(8));
                     editBtn.setTextSize(12);
                     editBtn.setOnClickListener(v -> showPublishDialog(name));
-                    btns.addView(editBtn, thirdLp(3, 3));
-
-                    TextView pathBtn = actionBtn("Ruta local", SURFACE_ALT, INK);
-                    pathBtn.setPadding(dp(8), dp(8), dp(8), dp(8));
-                    pathBtn.setTextSize(12);
-                    pathBtn.setOnClickListener(v -> {
-                        if (!siteFile.getParentFile().exists()) {
-                            //noinspection ResultOfMethodCallIgnored
-                            siteFile.getParentFile().mkdirs();
-                        }
-                        copyText("site-" + name, siteFile.getPath(), "Ruta copiada: " + siteFile.getName());
-                    });
-                    btns.addView(pathBtn, thirdLp(3, 0));
+                    btns.addView(editBtn, thirdLp(3, 0));
                 } else {
                     String baseName = name.endsWith(".chain") ? name.substring(0, name.length() - 6) : name;
-                    String cmd = "chain-publica " + name + " --file \"$env:USERPROFILE\\Desktop\\" + baseName + ".html\"";
+                    String cmd = "chain-publica " + name + " --dir \"$env:USERPROFILE\\Desktop\\" + baseName + "\"";
                     TextView copyBtn = actionBtn("Copiar cmd PC", SURFACE_ALT, INK);
                     copyBtn.setPadding(dp(8), dp(8), dp(8), dp(8));
                     copyBtn.setTextSize(12);
@@ -1238,7 +1502,7 @@ public final class MainActivity extends Activity {
             TextView num = text("#" + idx, 14, INK, true);
             num.setTypeface(Typeface.MONOSPACE);
             head.addView(num, new LinearLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.WRAP_CONTENT));
-            head.addView(text(who, 13, "Tu movil".equals(who) ? GREEN : MUTED, false),
+            head.addView(text(who, 13, who.startsWith("Tu movil") ? GREEN : MUTED, false),
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             head.addView(text(timeStr + (expanded ? "  ▴" : "  ▾"), 11, MUTED, false));
             head.setOnClickListener(v -> {
@@ -1318,7 +1582,7 @@ public final class MainActivity extends Activity {
 
         ledgerRowsContainer.removeAllViews();
         if (entries.isEmpty()) {
-            ledgerRowsContainer.addView(text("Aun sin movimientos. Cuando mines un bloque o recibas/envies tokens apareceran aqui.",
+            ledgerRowsContainer.addView(text("Aun sin movimientos. Cuando mines (o participes como minero activo) apareceran aqui.",
                     12, MUTED, false), marginTop(10));
             return;
         }
@@ -1415,6 +1679,12 @@ public final class MainActivity extends Activity {
         if (r == Math.rint(r)) return String.format(Locale.US, "%.1f", r);
         String s = String.format(Locale.US, "%.8f", r).replaceAll("0+$", "");
         return s.endsWith(".") ? s + "0" : s;
+    }
+
+    private static String formatBytes(long bytes) {
+        if (bytes < 1024L) return bytes + " B";
+        if (bytes < 1024L * 1024L) return String.format(Locale.US, "%.1f KB", bytes / 1024.0);
+        return String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0));
     }
 
     private void setDotColor(int color) {

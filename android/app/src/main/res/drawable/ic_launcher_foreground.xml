@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Browser Globe / Planet -->
+    <path
+        android:fillColor="#13294B"
+        android:strokeColor="#3B82F6"
+        android:strokeWidth="3.2"
+        android:pathData="M54,30 A24,24 0 1,0 54,78 A24,24 0 1,0 54,30 Z" />
+    <!-- Globe meridians & parallels -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#60A5FA"
+        android:strokeWidth="2.0"
+        android:pathData="M54,30 C44,39 44,69 54,78 M54,30 C64,39 64,69 54,78 M31,54 L77,54 M34,43 C44,47 64,47 74,43 M34,65 C44,61 64,61 74,65" />
+
+    <!-- Miner Pickaxe handle (angled across globe) -->
+    <path
+        android:strokeColor="#E2E8F0"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:pathData="M40,68 L63,45" />
+    <!-- Miner Pickaxe curved gold blade -->
+    <path
+        android:fillColor="#F59E0B"
+        android:strokeColor="#FDE68A"
+        android:strokeWidth="1.2"
+        android:pathData="M48,37 C56,36 65,40 71,52 L65,55 C61,47 55,44 47,43 Z" />
+
+    <!-- Secure UPLOAD bandwidth arrow (top-right, emerald green) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#22C55E"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M79,46 L79,26 M72,33 L79,26 L86,33" />
+
+    <!-- Secure DOWNLOAD bandwidth arrow (bottom-left, bright cyan) -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="3.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M29,62 L29,82 M22,75 L29,82 L36,75" />
+
+    <!-- Tiny security lock dot accent on top-left rim -->
+    <path
+        android:fillColor="#22C55E"
+        android:pathData="M31,26 L37,26 A2,2 0 0,1 39,28 L39,34 A2,2 0 0,1 37,36 L31,36 A2,2 0 0,1 29,34 L29,28 A2,2 0 0,1 31,26 Z" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#22C55E"
+        android:strokeWidth="2.0"
+        android:pathData="M31.5,26 L31.5,23.5 A2.5,2.5 0 0,1 36.5,23.5 L36.5,26" />
+</vector>

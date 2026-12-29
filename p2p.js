@@ -6,6 +6,7 @@ const EventEmitter = require('events');
 
 const {
   Wallet,
+  deriveAddress,
   deriveNodeId,
   validatePublicKey,
   createHandshakeChallenge,
@@ -5417,6 +5418,35 @@ class P2PNode extends EventEmitter {
       }
     }
     return list;
+  }
+
+  getActiveMinerAddresses(selfAddress = null) {
+    const seen = new Set();
+    const out = [];
+    const pushAddr = (addr) => {
+      if (typeof addr !== 'string') return;
+      const norm = addr.trim().toLowerCase();
+      if (/^[a-f0-9]{40}$/.test(norm) && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    };
+    if (selfAddress) {
+      pushAddr(selfAddress);
+    } else if (this.wallet && this.wallet.address) {
+      pushAddr(this.wallet.address);
+    }
+    for (const peer of this.peers.values()) {
+      if (peer.closed || !peer.handshaked) continue;
+      if (peer.operationMode !== 'full') continue;
+      if (!peer.publicKey) continue;
+      try {
+        pushAddr(deriveAddress(peer.publicKey));
+      } catch (_err) {
+        // Ignore malformed peer keys
+      }
+    }
+    return out;
   }
 
   getKnownPeers() {
