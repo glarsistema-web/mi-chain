@@ -657,7 +657,7 @@ public final class MainActivity extends Activity {
 
         idCard.addView(text("Si Chrome no abre http://www.chain, desactiva 'DNS privado' en Ajustes -> Red de Android.",
                 11, MUTED, false), marginTop(8));
-        idCard.addView(text("Mi-Chain Android v1.0.9 · Solo TLS cifrado", 11, MUTED, false), marginTop(4));
+        idCard.addView(text("Mi-Chain Android v1.0.10 · Solo TLS cifrado", 11, MUTED, false), marginTop(4));
         page.addView(idCard, marginTop(12));
 
         sv.addView(page);

@@ -351,7 +351,7 @@ public final class LocalGatewayServer {
         String modeText = "full".equals(mode.effectiveMode) ? "COMPLETO" : "LIGERO";
         return "<!DOCTYPE html><html lang=\"es\"><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
-                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.9</title>"
+                + "<meta http-equiv=\"refresh\" content=\"5\"><title>Mi-Chain Android v1.0.10</title>"
                 + "<style>:root{color-scheme:dark}*{box-sizing:border-box}"
                 + "body{margin:0;font-family:system-ui,-apple-system,sans-serif;background:#0b1120;color:#e2e8f0;font-size:15px;line-height:1.4}"
                 + ".w{max-width:680px;margin:0 auto;padding:16px 14px 30px}"
@@ -371,7 +371,7 @@ public final class LocalGatewayServer {
                 + ".btn{display:inline-block;padding:6px 12px;background:#2563eb;color:#fff;text-decoration:none;border-radius:6px;font-size:.84rem;font-weight:600}"
                 + ".muted{color:#64748b;font-size:.86rem}</style></head><body><div class=\"w\">"
                 + "<h1>Mi-Chain &middot; Nodo Android</h1>"
-                + "<p class=\"lead\">v1.0.9 &middot; Nodo P2P cifrado &middot; <a href=\"/blocks\" style=\"color:#60a5fa\">Explorar bloques</a> &middot; <a href=\"/blocks.json\" style=\"color:#60a5fa\">Descargar JSON</a></p>"
+                + "<p class=\"lead\">v1.0.10 &middot; Nodo P2P cifrado &middot; <a href=\"/blocks\" style=\"color:#60a5fa\">Explorar bloques</a> &middot; <a href=\"/blocks.json\" style=\"color:#60a5fa\">Descargar JSON</a></p>"
                 + "<div class=\"g\">"
                 + "<div class=\"c\"><div class=\"k\">Modo</div><div class=\"v\">" + esc(modeText) + "</div><div class=\"sub\">" + esc(mode.reason) + "</div></div>"
                 + "<div class=\"c\"><div class=\"k\">Peers</div><div class=\"v\">" + esc(String.valueOf(st.get("peerCount"))) + "</div><div class=\"sub\">Red P2P</div></div>"

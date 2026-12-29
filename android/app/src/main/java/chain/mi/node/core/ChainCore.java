@@ -1108,7 +1108,15 @@ public final class ChainCore {
                     currentMiningNonce = nonce;
                     long elapsedNs = Math.max(1L, System.nanoTime() - startNs);
                     currentHashRateHps = (long) ((nonce * 1e9) / elapsedNs);
-                    Thread.yield();
+                    if ((nonce & 0xFFFL) == 0L) {
+                        try {
+                            Thread.sleep(1L);
+                        } catch (InterruptedException ignored) {
+                            return null;
+                        }
+                    } else {
+                        Thread.yield();
+                    }
                 }
             }
             return null;

@@ -11,8 +11,10 @@ import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
+import android.net.LinkProperties;
 import android.net.Network;
 import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.VpnService;
 import android.net.wifi.WifiManager;
 import android.os.BatteryManager;
@@ -36,9 +38,14 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
+import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.Socket;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -68,8 +75,22 @@ public final class MiChainVpnService extends VpnService {
     public static final String VIRTUAL_GATEWAY_IP = "10.255.255.10";
     private static final String UPSTREAM_DNS_PRIMARY = "1.1.1.1";
     private static final String UPSTREAM_DNS_FALLBACK = "8.8.8.8";
+    private static final int UPSTREAM_DNS_TIMEOUT_MS = 800;
+    private static final int DNS_CACHE_MAX_ENTRIES = 512;
+    private static final long DNS_CACHE_TTL_OK_MS = 60_000L;
+    private static final long DNS_CACHE_TTL_NX_MS = 10_000L;
     private static final String CHANNEL_ID = "mi_chain_vpn";
     private static final int NOTIF_ID = 4001;
+
+    private static final class DnsCacheEntry {
+        final byte[] wire;
+        final long expiresAtMs;
+
+        DnsCacheEntry(byte[] wire, long expiresAtMs) {
+            this.wire = wire;
+            this.expiresAtMs = expiresAtMs;
+        }
+    }
 
     public static volatile boolean isRunning = false;
     public static volatile int activeGatewayPort = 4001;
@@ -91,6 +112,9 @@ public final class MiChainVpnService extends VpnService {
     private Thread tunReaderThread;
     private BroadcastReceiver batteryReceiver;
     private ConnectivityManager.NetworkCallback networkCallback;
+    private volatile Network underlyingNetwork;
+    private final List<String> upstreamDnsServers = new CopyOnWriteArrayList<>();
+    private final LinkedHashMap<String, DnsCacheEntry> dnsCache = new LinkedHashMap<>(128, 0.75f, true);
     private int dnsIpInt;
     private long lastNotifUpdateMs = 0L;
 
@@ -283,6 +307,11 @@ public final class MiChainVpnService extends VpnService {
                     .addRoute(TUN_DNS_IP, 32)
                     .addRoute(VIRTUAL_GATEWAY_IP, 32);
 
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                // Prevents Android from treating downloads (GitHub, browser) as metered/throttled.
+                builder.setMetered(false);
+            }
+
             try {
                 builder.addDisallowedApplication(getPackageName());
             } catch (Exception ignored) {
@@ -293,8 +322,15 @@ public final class MiChainVpnService extends VpnService {
                 stopAll();
                 return;
             }
+            Network baseNet = underlyingNetwork;
+            if (baseNet != null) {
+                try {
+                    setUnderlyingNetworks(new Network[]{baseNet});
+                } catch (Exception ignored) {
+                }
+            }
             tunOut = new FileOutputStream(tunInterface.getFileDescriptor());
-            dnsPool = Executors.newFixedThreadPool(12);
+            dnsPool = Executors.newFixedThreadPool(32);
             tcpBridge = new TunTcpBridge(VIRTUAL_GATEWAY_IP, activeGatewayPort, this::writeTunPacket);
 
             tunReaderThread = new Thread(this::tunReadLoop, "mi-chain-tun-reader");
@@ -381,23 +417,68 @@ public final class MiChainVpnService extends VpnService {
     }
 
     private byte[] forwardUpstreamDns(byte[] queryPayload, DnsCodec.Query q) {
-        String[] servers = new String[]{UPSTREAM_DNS_PRIMARY, UPSTREAM_DNS_FALLBACK};
+        String cacheKey = q.qname + ":" + q.qtype + ":" + q.qclass;
+        byte[] cached = getCachedDns(cacheKey, q.id);
+        if (cached != null) return cached;
+
+        List<String> servers = new ArrayList<>(upstreamDnsServers);
+        if (!servers.contains(UPSTREAM_DNS_PRIMARY)) servers.add(UPSTREAM_DNS_PRIMARY);
+        if (!servers.contains(UPSTREAM_DNS_FALLBACK)) servers.add(UPSTREAM_DNS_FALLBACK);
+
         for (String srv : servers) {
             try (DatagramSocket sock = new DatagramSocket()) {
                 protect(sock);
-                sock.setSoTimeout(3_000);
+                sock.setSoTimeout(UPSTREAM_DNS_TIMEOUT_MS);
                 InetAddress addr = InetAddress.getByName(srv);
                 sock.send(new DatagramPacket(queryPayload, queryPayload.length, addr, 53));
-                byte[] rx = new byte[1500];
+                byte[] rx = new byte[4096];
                 DatagramPacket pkt = new DatagramPacket(rx, rx.length);
                 sock.receive(pkt);
-                byte[] out = new byte[pkt.getLength()];
-                System.arraycopy(rx, 0, out, 0, pkt.getLength());
+                int len = pkt.getLength();
+                if (len < 12) continue;
+                byte[] out = new byte[len];
+                System.arraycopy(rx, 0, out, 0, len);
+                putCachedDns(cacheKey, out);
                 return out;
             } catch (IOException ignored) {
             }
         }
         return DnsCodec.buildErrorResponse(q.id, q.flags, q.questionBytes, DnsCodec.RCODE_SERVFAIL);
+    }
+
+    private byte[] getCachedDns(String key, int queryId) {
+        long now = System.currentTimeMillis();
+        synchronized (dnsCache) {
+            DnsCacheEntry entry = dnsCache.get(key);
+            if (entry == null) return null;
+            if (entry.expiresAtMs <= now) {
+                dnsCache.remove(key);
+                return null;
+            }
+            byte[] copy = new byte[entry.wire.length];
+            System.arraycopy(entry.wire, 0, copy, 0, copy.length);
+            copy[0] = (byte) ((queryId >>> 8) & 0xFF);
+            copy[1] = (byte) (queryId & 0xFF);
+            return copy;
+        }
+    }
+
+    private void putCachedDns(String key, byte[] wire) {
+        if (wire == null || wire.length < 12) return;
+        boolean isResponse = (wire[2] & 0x80) != 0;
+        boolean isTruncated = (wire[2] & 0x02) != 0;
+        int rcode = wire[3] & 0x0F;
+        if (!isResponse || isTruncated || (rcode != 0 && rcode != 3)) return;
+        long ttlMs = rcode == 0 ? DNS_CACHE_TTL_OK_MS : DNS_CACHE_TTL_NX_MS;
+        byte[] copy = new byte[wire.length];
+        System.arraycopy(wire, 0, copy, 0, wire.length);
+        synchronized (dnsCache) {
+            while (dnsCache.size() >= DNS_CACHE_MAX_ENTRIES) {
+                String eldest = dnsCache.keySet().iterator().next();
+                dnsCache.remove(eldest);
+            }
+            dnsCache.put(key, new DnsCacheEntry(copy, System.currentTimeMillis() + ttlMs));
+        }
     }
 
     private void writeTunPacket(byte[] packet) {
@@ -434,26 +515,91 @@ public final class MiChainVpnService extends VpnService {
 
         ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
         if (cm != null) {
+            // Seed current non-VPN network DNS immediately before callback fires.
+            pickInitialUnderlyingNetwork(cm);
             networkCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    updateNet(cm);
+                    applyUnderlyingNetwork(cm, network);
                 }
 
                 @Override
                 public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
-                    updateNet(cm);
+                    applyUnderlyingNetwork(cm, network);
+                }
+
+                @Override
+                public void onLinkPropertiesChanged(Network network, LinkProperties lp) {
+                    refreshUpstreamDns(lp);
                 }
 
                 @Override
                 public void onLost(Network network) {
+                    if (network.equals(underlyingNetwork)) {
+                        underlyingNetwork = null;
+                        pickInitialUnderlyingNetwork(cm);
+                    }
                     updateNet(cm);
                 }
             };
             try {
-                cm.registerDefaultNetworkCallback(networkCallback);
+                NetworkRequest req = new NetworkRequest.Builder()
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                        .build();
+                cm.registerNetworkCallback(req, networkCallback);
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    private void pickInitialUnderlyingNetwork(ConnectivityManager cm) {
+        try {
+            Network[] all = cm.getAllNetworks();
+            for (Network n : all) {
+                NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                if (caps != null
+                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                    applyUnderlyingNetwork(cm, n);
+                    if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                        return;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void applyUnderlyingNetwork(ConnectivityManager cm, Network network) {
+        if (network == null) return;
+        underlyingNetwork = network;
+        try {
+            refreshUpstreamDns(cm.getLinkProperties(network));
+        } catch (Exception ignored) {
+        }
+        if (tunInterface != null) {
+            try {
+                setUnderlyingNetworks(new Network[]{network});
+            } catch (Exception ignored) {
+            }
+        }
+        updateNet(cm);
+    }
+
+    private void refreshUpstreamDns(LinkProperties lp) {
+        if (lp == null) return;
+        List<String> found = new ArrayList<>();
+        for (InetAddress addr : lp.getDnsServers()) {
+            if (!(addr instanceof Inet4Address)) continue;
+            String host = addr.getHostAddress();
+            if (host == null || host.isEmpty() || TUN_DNS_IP.equals(host) || host.startsWith("127.")) continue;
+            if (!found.contains(host)) found.add(host);
+        }
+        if (!found.isEmpty()) {
+            upstreamDnsServers.clear();
+            upstreamDnsServers.addAll(found);
         }
     }
 
@@ -492,9 +638,9 @@ public final class MiChainVpnService extends VpnService {
         return detectNetworkType(cm);
     }
 
-    private static String detectNetworkType(ConnectivityManager cm) {
+    private String detectNetworkType(ConnectivityManager cm) {
         if (cm == null) return "unknown";
-        Network active = cm.getActiveNetwork();
+        Network active = underlyingNetwork != null ? underlyingNetwork : cm.getActiveNetwork();
         if (active == null) return "offline";
         NetworkCapabilities caps = cm.getNetworkCapabilities(active);
         if (caps == null) return "offline";
@@ -507,6 +653,16 @@ public final class MiChainVpnService extends VpnService {
     private void refreshStatus() {
         P2PNodeEngine eng = engine;
         if (eng == null) return;
+        // Release Wi-Fi MulticastLock once connected so radio doesn't throttle normal downloads.
+        try {
+            WifiManager.MulticastLock ml = multicastLock;
+            if (ml != null) {
+                boolean needLock = eng.getHandshakedPeerCount() == 0 && "wifi".equals(detectNetworkType());
+                if (needLock && !ml.isHeld()) ml.acquire();
+                else if (!needLock && ml.isHeld()) ml.release();
+            }
+        } catch (Exception ignored) {
+        }
         Map<String, Object> snap = eng.getStatusSnapshot();
         snap.put("batteryPct", detectBatteryPct());
         activeSnapshot = snap;
